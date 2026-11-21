@@ -91,3 +91,12 @@ test('Groq TPM guard reserves estimated tokens for pending requests', async () =
   if (previous === undefined) delete process.env.AI_GROQ_TPM_GUARD;
   else process.env.AI_GROQ_TPM_GUARD = previous;
 });
+
+test('groqTpmRetryAfterMs protects gpt-oss-120b and rejects single requests exceeding the 8k TPM budget', () => {
+  resetGroqTpmWindow();
+  // Pojedyncze żądanie > 95% z 8000 nie może przejść z retryAfter = 0
+  assert.ok(groqTpmRetryAfterMs('openai/gpt-oss-120b', 8500) > 0);
+  assert.ok(groqTpmRetryAfterMs('openai/gpt-oss-20b', 8500) > 0);
+  // Małe żądanie na pustym oknie mieści się od razu
+  assert.equal(groqTpmRetryAfterMs('openai/gpt-oss-120b', 3000), 0);
+});

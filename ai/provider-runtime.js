@@ -31,7 +31,10 @@ const boostedPayloads = new WeakSet();
 // Limity innych modeli są wyłączone, dopóki nie podasz ich w AI_GROQ_TPM_LIMITS
 // (JSON, np. {"openai/gpt-oss-120b":8000}). AI_GROQ_TPM_GUARD=0 wyłącza licznik.
 const GROQ_TPM_WINDOW_MS = 60_000;
-const GROQ_TPM_DEFAULT_LIMITS = { 'openai/gpt-oss-20b': 8000 };
+const GROQ_TPM_DEFAULT_LIMITS = {
+  'openai/gpt-oss-120b': 8000,
+  'openai/gpt-oss-20b': 8000,
+};
 const GROQ_TPM_SAFETY = 0.95;
 const GROQ_TPM_DEFAULT_ESTIMATE = 4500;
 const groqTpmEvents = new Map();
@@ -95,8 +98,9 @@ function groqTpmRetryAfterMs(model, estimatedTokens, now = Date.now()) {
   if (!limit) return 0;
   const budget = limit * GROQ_TPM_SAFETY;
   const estimate = Number(estimatedTokens) > 0 ? Number(estimatedTokens) : GROQ_TPM_DEFAULT_ESTIMATE;
-  // Pojedyncze żądanie większe niż limit i tak nie przejdzie; niech zdecyduje API.
-  if (estimate > budget) return 0;
+  // Pojedyncze żądanie większe niż budżet TPM (np. >7600 przy limicie 8000) na pewno
+  // dostanie 429 — nie wysyłaj go w ciemno, tylko pozwól fallbackowi przejść na innego dostawcę.
+  if (estimate > budget) return GROQ_TPM_WINDOW_MS;
   const events = activeGroqTpmEvents(String(model), now);
   if (decayedGroqUsage(events, now) + estimate <= budget) return 0;
   // Żądania w locie nie wygasają; jeśli same blokują, nie ma sensu liczyć dalej.

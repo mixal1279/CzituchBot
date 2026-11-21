@@ -2199,9 +2199,9 @@ async function walidujOdpowiedzGroq(persona, pytanie, odpowiedz, dane, requestId
   // Groq ma limit TPM. Zamiast pomijać walidację przy dużym retrieval context,
   // wybieramy krótkie, najbardziej trafne zdania z oryginalnych źródeł.
   // Lokalne sprawdzanie cytatów nadal używa pełnego `dane`, nie skróconego promptu.
-  const groqEvidenceLimitChars = Math.max(8000, Number(process.env.AI_GROQ_VALIDATOR_MAX_EVIDENCE_CHARS) || 12000);
+  const groqEvidenceLimitChars = Math.max(4000, Number(process.env.AI_GROQ_VALIDATOR_MAX_EVIDENCE_CHARS) || 7500);
   const promptEvidence = String(dane).length > groqEvidenceLimitChars
-    ? buildBoundedValidatorEvidence(pytanie, odpowiedz, dane, Math.min(10500, groqEvidenceLimitChars - 1200))
+    ? buildBoundedValidatorEvidence(pytanie, odpowiedz, dane, Math.min(6500, groqEvidenceLimitChars - 1000))
     : dane;
   const { system, user } = zbudujPromptWalidatora(pytanie, odpowiedz, promptEvidence, requestMeta);
   const controller = new AbortController();
