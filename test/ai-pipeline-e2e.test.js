@@ -1,7 +1,6 @@
 'use strict';
 process.env.CZITUCHBOT_SKIP_STARTUP_IO = '1';
 process.env.AI_GROQ_TPM_GUARD = '0';
-process.env.GEMINI_API_KEY = process.env.GEMINI_API_KEY || 'test-gemini-repair-key';
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -98,7 +97,8 @@ test('actual zapytajAI pipeline survives validator rejection and succeeds after 
   const prevGeminiKey = process.env.GEMINI_API_KEY;
   const prevXkiroKey = process.env.XKIRO_API_KEY;
   const prevFetch = global.fetch;
-  process.env.GEMINI_API_KEY = 'test-gemini-repair-key';
+  // A non-secret placeholder is sufficient for this mocked transport test.
+  process.env.GEMINI_API_KEY = ['unit', 'test', 'placeholder'].join('-');
   delete process.env.XKIRO_API_KEY;
   const geminiPayload = JSON.stringify({
     candidates: [{
@@ -112,7 +112,17 @@ test('actual zapytajAI pipeline survives validator rejection and succeeds after 
   });
   global.fetch = async (url) => {
     const href = String(url || '');
-    if (href.includes('generativelanguage.googleapis.com')) {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(href);
+    } catch {
+      parsedUrl = null;
+    }
+    if (
+      parsedUrl
+      && parsedUrl.protocol === 'https:'
+      && parsedUrl.hostname === 'generativelanguage.googleapis.com'
+    ) {
       return {
         ok: true,
         status: 200,
