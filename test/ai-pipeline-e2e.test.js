@@ -1,5 +1,10 @@
 'use strict';
 process.env.CZITUCHBOT_SKIP_STARTUP_IO = '1';
+process.env.AI_GROQ_TPM_GUARD = '0';
+// czituch_bot.js snapshots provider keys during module initialization.
+// Set a non-secret test placeholder before requiring it so Gemini repair
+// fallback can reach the mocked global.fetch transport below.
+process.env.GEMINI_API_KEY = process.env.GEMINI_API_KEY || ['unit', 'test', 'placeholder'].join('-');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -51,7 +56,7 @@ test('actual zapytajAI pipeline survives validator rejection and succeeds after 
         'Po transferze do ciała GLaDOS Wheatley przejmuje kontrolę nad systemem.',
         'Dodatkowy kontekst fixture: transfer, system Aperture, GLaDOS i Wheatley są opisane w tym samym źródle testowym. '.repeat(12),
         '<<<END_UNTRUSTED_SOURCE_CONTENT>>>',
-      ].join('\\n'),
+      ].join('\n'),
       meta: { sourceCount: 2 },
     };
   };
@@ -93,24 +98,70 @@ test('actual zapytajAI pipeline survives validator rejection and succeeds after 
     };
   };
 
-  await zapytajAI(
-    'tester',
-    'Co dzieje się z Wheatleyem w Portal 2?',
-    [],
-    'Odpowiadaj po polsku. Korzystaj wyłącznie z danych referencyjnych.',
-    async message => sent.push(String(message)),
-    {
-      aiProfile: 'generic',
-      memoryUserId: 'e2e-test-user',
-      __testDeps: {
-        groq: fakeGroq,
-        searchTavily: fakeSearch,
-        validateAI: fakeValidator,
-        loadMemory: async () => [],
-        maxWyszukanTavily: 3,
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const prevXkiroKey = process.env.XKIRO_API_KEY;
+  const prevFetch = global.fetch;
+  delete process.env.XKIRO_API_KEY;
+  const geminiPayload = JSON.stringify({
+    candidates: [{
+      finishReason: 'STOP',
+      content: {
+        parts: [{
+          text: 'Wheatley zostaje przeniesiony do ciała GLaDOS i uzyskuje kontrolę nad systemem Aperture.',
+        }],
       },
-    },
-  );
+    }],
+  });
+  global.fetch = async (url) => {
+    const href = String(url || '');
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(href);
+    } catch {
+      parsedUrl = null;
+    }
+    if (
+      parsedUrl
+      && parsedUrl.protocol === 'https:'
+      && parsedUrl.hostname === 'generativelanguage.googleapis.com'
+    ) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => geminiPayload,
+        json: async () => JSON.parse(geminiPayload),
+      };
+    }
+    if (typeof prevFetch === 'function') return prevFetch(url);
+    throw new Error(`Unexpected fetch in E2E test: ${href}`);
+  };
+  try {
+    await zapytajAI(
+      'tester',
+      'Co dzieje się z Wheatleyem w Portal 2?',
+      [],
+      'Odpowiadaj po polsku. Korzystaj wyłącznie z danych referencyjnych.',
+      async message => sent.push(String(message)),
+      {
+        aiProfile: 'generic',
+        memoryUserId: 'e2e-test-user',
+        __testDeps: {
+          groq: fakeGroq,
+          searchTavily: fakeSearch,
+          validateAI: fakeValidator,
+          loadMemory: async () => [],
+          maxWyszukanTavily: 3,
+        },
+      },
+    );
+  } finally {
+    global.fetch = prevFetch;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    if (prevXkiroKey === undefined) delete process.env.XKIRO_API_KEY;
+    else process.env.XKIRO_API_KEY = prevXkiroKey;
+  }
 
   assert.ok(groqCalls >= 2, `oczekiwano co najmniej dwóch wywołań Groq, było ${groqCalls}`);
   assert.ok(retrievalCalls >= 1, 'pipeline powinien wykonać retrieval');

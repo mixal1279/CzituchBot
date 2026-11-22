@@ -1,0 +1,4 @@
+const test=require("node:test"),assert=require("node:assert/strict"),cv=require("../ai/claimValidation");
+test("Arasace -> Arasaka",()=>{assert.equal(cv.czyNazwaWlasnaWystepuje("Arasace","a hatred for the mega corp Arasaka"),true);});
+test("not far nie jest negacja",()=>{assert.equal(cv.sprawdzTwardeKonflikty("a sighting at Western Watchtower not far west of the city","Mirmulnir appears at the Western Watchtower near Whiterun.",{evidenceQuote:"a sighting at Western Watchtower not far west of the city"}).ok,true);});
+test("Bitwy i Postawa nie sa nazwami wlasnymi",()=>{assert.equal(cv.wyodrebnijNazwyWlasne("Vesemir ginie podczas Bitwy o Kaer Morhen.").some(n=>n.toLowerCase()==="bitwy"),false);assert.equal(cv.wyodrebnijNazwyWlasne("Postawa Astariona ksztaltowala sie przez wieki.").some(n=>n.toLowerCase()==="postawa"),false);});
