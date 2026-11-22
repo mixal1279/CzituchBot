@@ -554,7 +554,7 @@ function wyodrebnijNazwyWlasne(value, options = {}) {
       const knownOracleCandidate = options.nameOracle instanceof Set
         && [...new Set([token.toLocaleLowerCase('pl-PL'), normalizujTokenWyroczni(token), ...wariantyNazwyDoDopasowania(token).map(normalizujTokenWyroczni)])]
           .some(variant => options.nameOracle.has(variant));
-      const isGenericPolishTranslatable = /^(?:kosciol\w*|kosciel\w*|katedr\w*|swiatyn\w*|kaplic\w*|ruin\w*|twierdz\w*|fortec\w*|zamk\w*|zamek|wiez\w*|jaskini\w*|grobow\w*|katakumb\w*|krolestw\w*|cesarstw\w*|zakon\w*|gildi\w*|komuni\w*|tlac\w*|plonac\w*|wielk\w*|mroczn\w*|czarn\w*|bial\w*|czerwon\w*|zlot\w*|srebrn\w*|starozytn\w*|przeklet\w*|opuszczon\w*|polnocn\w*|poludniow\w*|wschodni\w*|zachodni\w*|wysok\w*|lesn\w*|elf\w*|krasnolud\w*|gnom\w*|ork\w*|wampir\w*|pomiot\w*|zlodziej\w*|lotr\w*|wojownik\w*|mag\w*|czarodziej\w*|paladyn\w*|kaplan\w*|lowc\w*|barbarzync\w*|nekromant\w*|klas\w*|ras\w*|smok\w*|smocz\w*|miecz\w*|broni\w*|zbro\w*|tarcz\w*|woz\w*|skarb\w*)$/u.test(normalizedCandidate);
+      const isGenericPolishTranslatable = /^(?:kosciol\w*|kosciel\w*|katedr\w*|swiatyn\w*|kaplic\w*|ruin\w*|twierdz\w*|fortec\w*|zamk\w*|zamek|wiez\w*|jaskini\w*|grobow\w*|katakumb\w*|krolestw\w*|cesarstw\w*|zakon\w*|gildi\w*|komuni\w*|tlac\w*|plonac\w*|wielk\w*|mroczn\w*|czarn\w*|bial\w*|czerwon\w*|zlot\w*|srebrn\w*|starozytn\w*|przeklet\w*|opuszczon\w*|polnocn\w*|poludniow\w*|wschodni\w*|zachodni\w*|wysok\w*|lesn\w*|elf\w*|krasnolud\w*|gnom\w*|ork\w*|wampir\w*|pomiot\w*|zlodziej\w*|lotr\w*|wojownik\w*|mag\w*|czarodziej\w*|paladyn\w*|kaplan\w*|lowc\w*|barbarzync\w*|nekromant\w*|klas\w*|ras\w*|smok\w*|smocz\w*|miecz\w*|broni\w*|zbro\w*|tarcz\w*|woz\w*|skarb\w*|bitw\w*|postaw\w*)$/u.test(normalizedCandidate);
       if ((GENERIC_CAPITALIZED_WORDS.has(normalizedCandidate) || isGenericPolishTranslatable)
         && !knownAliasCandidate && !knownOracleCandidate) continue;
       if (atSentenceStart && options.nameOracle instanceof Set) {
@@ -724,6 +724,7 @@ function wariantyNazwyDoDopasowania(entity) {
   // dawalo rdzen („arasak”), ktorego nie ma w tekscie zrodlowym jako osobnego tokenu.
   if (/[eyi]$/u.test(token) && token.length - 1 >= 4) variants.add(token.slice(0, -1) + 'a');
   if (token.endsWith('ie') && token.length - 2 >= 4) variants.add(token.slice(0, -2) + 'a');
+  if (token.endsWith('ce') && token.length - 2 >= 4) variants.add(token.slice(0, -2) + 'ka');
   // Miejscownik z przemiana spolgloski: Novigradzie -> Novigrad, Velenie -> Velen (juz obslugiwane), Hindarsfjalle itp.
   const alternations = [['scie', 'st'], ['scie', 'st'], ['dzie', 'd'], ['cie', 't'], ['rze', 'r'], ['sie', 's'], ['zie', 'g']];
   for (const [from, to] of alternations) {
@@ -846,10 +847,12 @@ function sprawdzTwardeKonflikty(evidence, claim, options = {}) {
   // tekstu strony. Pełny kontekst nadal służy pozostałym kontrolom.
   const polaritySource = String(options.evidenceQuote || '').trim()
     || wybierzKlausuleDowoduDlaClaimu(e, c);
-  const evidenceForNegation = polaritySource.replace(
-    /\b(?:although|though|while)\s+(?:it|this|that)\s+(?:was|is|has been)\s+never\s+explained\b[,;:]?\s*/giu,
-    ' ',
-  );
+  const evidenceForNegation = polaritySource
+    .replace(
+      /\b(?:although|though|while)\s+(?:it|this|that)\s+(?:was|is|has been)\s+never\s+explained\b[,;:]?\s*/giu,
+      ' ',
+    )
+    .replace(/\bnot\s+far\b/giu, ' ');
   // Portugalskie „no” jest zrostem przyimka „em” z rodzajnikiem,
   // a nie negacją. Usuwamy je tylko wtedy, gdy fragment ma wyraźne
   // sygnały portugalskiego; angielskie „no siblings/no damage” pozostaje negacją.
