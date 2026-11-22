@@ -1,6 +1,7 @@
 'use strict';
 process.env.CZITUCHBOT_SKIP_STARTUP_IO = '1';
 process.env.AI_GROQ_TPM_GUARD = '0';
+process.env.GEMINI_API_KEY = process.env.GEMINI_API_KEY || 'test-gemini-repair-key';
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
