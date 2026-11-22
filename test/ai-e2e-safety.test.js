@@ -143,7 +143,7 @@ test('validator never silently truncates a claim list above its contract limit',
   const claim = { claim: 'potwierdzony fakt', supported: true, source_ids: ['SOURCE 1'], evidence_quote: 'potwierdzony fakt' };
   const result = normalizujWynikWalidatora({
     valid: true, reason: 'ok', unsupported_claims: [], supported: true, relevant: true,
-    complete: true, hallucination: false, confidence: 1, claims: Array(13).fill(claim),
+    complete: true, hallucination: false, confidence: 1, claims: Array(25).fill(claim),
   }, 'test', 'test', new Set(['SOURCE 1']), data);
   assert.notEqual(result.status, 'accepted');
   assert.match(result.reason, /więcej claims/);
