@@ -674,11 +674,11 @@ function normalizujWynikWalidatora(wynik, model, provider = 'gemini', allowedSou
   const rawClaims = Array.isArray(wynik.claims)
     ? wynik.claims
     : (Array.isArray(wynik.claims_list) ? wynik.claims_list : []);
-  const tooManyClaims = rawClaims.length > 12;
+  const tooManyClaims = rawClaims.length > 24;
   // Providers sometimes serialize the same strict-schema fields using
   // common singular/camelCase aliases. Normalize field names only; never
   // invent a source ID or evidence quote. Local evidence checks remain strict.
-  const reboundClaims = rawClaims.slice(0, 12).map(claim => {
+  const reboundClaims = rawClaims.slice(0, 24).map(claim => {
     const rawSourceIds = Array.isArray(claim?.source_ids)
       ? claim.source_ids
       : Array.isArray(claim?.sourceIds)

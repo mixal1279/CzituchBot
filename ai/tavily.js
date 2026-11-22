@@ -669,7 +669,9 @@ function czyZablokowanyHostTavily(url) {
     // GameFAQs jest przydatne dla poradników, ale jego Boards/Q&A to głównie
     // zgłoszenia „can't unlock / doesn't work”, a nie instrukcje przejścia.
     const forumPath = /(?:^|[\/_-])(?:boards?|qa|q-and-a|questions?|forums?)(?:[\/_-]|$)/i.test(parsed.pathname);
-    return TAVILY_BLOKOWANE_HOSTY.has(host) || (host === 'gamefaqs.gamespot.com' && forumPath);
+    // Odrzucaj obcojęzyczne podstrony wiki (np. /es/wiki/, /fr/wiki/, /ru/wiki/), zostawiając EN i PL.
+    const foreignWikiPath = /^\/(?:es|fr|de|it|pt|pt-br|ru|ja|zh|zh-cn|zh-tw|ko|tr|uk|nl|vi|id|th|cs|hu|ro|sv|fi|no|da|ar|he)\/wiki\//i.test(parsed.pathname);
+    return TAVILY_BLOKOWANE_HOSTY.has(host) || (host === 'gamefaqs.gamespot.com' && forumPath) || foreignWikiPath;
   }
   catch (_) { return true; }
 }

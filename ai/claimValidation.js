@@ -313,6 +313,11 @@ function wyodrebnijLiczbyIDaty(value) {
     .replace(/(?<=\d)[\s\u00a0\u202f](?=\d{3}(?:\D|$))/gu, '')
     .replace(/\b([1-9]\d{0,2})[,.](000)(?=\D|$)/gu, '$1$2')
     .replace(/,/g, '.');
+  // Angielskie liczebniki słowne dla setek/tysięcy (np. "two hundred years" -> "200 years").
+  const EN_UNITS = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9 };
+  text = text.replace(/\b(one|two|three|four|five|six|seven|eight|nine)\s+(hundred|thousand)\b/gu, (_, u, mult) => {
+    return String(EN_UNITS[u] * (mult === 'thousand' ? 1000 : 100));
+  });
   const decadeFacts = [];
   // Dekada liczona numerycznie z roku (1980, 2000, 2010). Sklejanie cyfry wieku z cyfra dekady
   // dawalo „200” dla lat 2000. i „190” dla lat 1900., wiec „2000s” nigdy nie zgadzalo sie z „'00s”.

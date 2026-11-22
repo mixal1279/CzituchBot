@@ -6,6 +6,7 @@
 // nie zgaduj tlumaczen. Nazwa nieobecna w tej tabeli nadal podlega pelnej,
 // twardej kontroli w dowodzie.
 const ENTITY_ALIAS_GROUPS = Object.freeze([
+  { canonical: 'Texas', names: ['Texas', 'Teksas', 'Teksasie', 'Teksasu', 'Teksasem', 'Teksasowi'] },
   // GTA V: polski tytul misji „Prolog” odpowiada angielskiemu „Prologue”.
   { canonical: 'prologue', names: ['Prologue', 'Prolog'] },
   // Skyrim: Dovahkiin is the in-world name for the Dragonborn; preserve both
