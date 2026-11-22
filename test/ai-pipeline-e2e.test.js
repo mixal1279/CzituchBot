@@ -1,6 +1,10 @@
 'use strict';
 process.env.CZITUCHBOT_SKIP_STARTUP_IO = '1';
 process.env.AI_GROQ_TPM_GUARD = '0';
+// czituch_bot.js snapshots provider keys during module initialization.
+// Set a non-secret test placeholder before requiring it so Gemini repair
+// fallback can reach the mocked global.fetch transport below.
+process.env.GEMINI_API_KEY = process.env.GEMINI_API_KEY || ['unit', 'test', 'placeholder'].join('-');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -97,8 +101,6 @@ test('actual zapytajAI pipeline survives validator rejection and succeeds after 
   const prevGeminiKey = process.env.GEMINI_API_KEY;
   const prevXkiroKey = process.env.XKIRO_API_KEY;
   const prevFetch = global.fetch;
-  // A non-secret placeholder is sufficient for this mocked transport test.
-  process.env.GEMINI_API_KEY = ['unit', 'test', 'placeholder'].join('-');
   delete process.env.XKIRO_API_KEY;
   const geminiPayload = JSON.stringify({
     candidates: [{
