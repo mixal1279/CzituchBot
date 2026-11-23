@@ -695,7 +695,9 @@
           "mustIncludeAny": [
             [
               "rdzeń osobowości",
-              "personality core"
+              "personality core",
+              "sfera z osobowością",
+              "Intelligence Dampening Sphere"
             ]
           ],
           "mustNot": [],
@@ -896,12 +898,17 @@
           "mustIncludeAny": [
             [
               "9 godzin",
-              "9h"
+              "9h",
+              "8h 35min",
+              "8h",
+              "8,5",
+              "8.5"
             ],
             [
               "główna historia",
               "główna fabuła",
-              "main story"
+              "main story",
+              "główny wątek"
             ]
           ],
           "mustNot": [],
@@ -1274,7 +1281,11 @@
             [
               "przybrany ojciec",
               "adopcyjny ojciec",
-              "ojciec i córka"
+              "ojciec i córka",
+              "adoptowaną córką",
+              "adoptowana córka",
+              "przybraną córką",
+              "przybrana córka"
             ]
           ],
           "mustNot": [],
