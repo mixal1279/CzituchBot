@@ -8964,11 +8964,9 @@ function walidujEventSubReconnectUrl(reconnectUrl) {
       parsed.hash
     ) return null;
 
-    // Host pozostaje stałą, zaufaną wartością. Zachowujemy ścieżkę i query
-    // Twitcha, ale dopuszczamy wyłącznie znane ścieżki reconnectu.
-    const sciezka = parsed.pathname === '/' ? '' : parsed.pathname === '/ws' ? '/ws' : null;
-    if (sciezka === null) return null;
-    return { pathname: sciezka || '/', search: parsed.search };
+    // Twitch wymaga użycia reconnect_url dokładnie w postaci otrzymanej.
+    // Walidujemy origin i składnię, ale nie rekonstruujemy URL ani query stringa.
+    return reconnectUrl;
   } catch (_) {
     return null;
   }
@@ -9039,13 +9037,8 @@ function podepnijHandleryEventSub(ws, twitchClient, config, userIdsPromise = nul
       if (stan.reconnectFrom) { console.warn('[EventSub] ⚠️ Migracja sesji już trwa; ignoruję duplikat reconnect.'); return; }
       console.log('[EventSub] 🔄 Łączę z reconnect_url przekazanym przez Twitcha...');
       stan.reconnectFrom = ws;
-      // URL budujemy od stałego originu; z komunikatu Twitcha przenosimy wyłącznie
-      // zwalidowaną ścieżkę i query zawierające bilet migracyjny.
-      const adresReconnect = new URL('wss://eventsub.wss.twitch.tv/');
-      adresReconnect.pathname = bezpiecznyReconnectUrl.pathname;
-      adresReconnect.search = bezpiecznyReconnectUrl.search;
-      // codeql[js/request-forgery] Host jest stały i nie pochodzi z danych wiadomości.
-      const nowyWs = new WebSocket(adresReconnect);
+      // Host i protokół zostały zweryfikowane; używamy URL Twitcha bez modyfikacji.
+      const nowyWs = new WebSocket(bezpiecznyReconnectUrl);
       lifecycle.zarejestrujWebSocket(nowyWs, 'Twitch EventSub (migracja)');
       stan.ws = nowyWs;
       podepnijHandleryEventSub(nowyWs, twitchClient, config);
@@ -9358,7 +9351,13 @@ async function odswiezTokenTwitchChat(botKey) {
 function uruchomTwitch(config) {
   const client = new tmi.Client({
     options: { debug: false },
-    connection: { reconnect: true, secure: true, maxReconnectAttempts: Infinity, reconnectInterval: 30000 },
+    connection: {
+      reconnect: true,
+      secure: true,
+      maxReconnectAttempts: Infinity,
+      reconnectInterval: 5000,
+      maxReconnectInterval: 30000,
+    },
     identity: {
       username: config.botNick,
       password: async () => getTwitchChatToken(config.botKey) || config.token,
