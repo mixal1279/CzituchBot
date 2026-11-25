@@ -1,2 +1,0 @@
-/**
- * CzituchBot – YouTube + Twitch (UNIFIED)
