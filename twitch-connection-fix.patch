@@ -1,0 +1,112 @@
+--- a/czituch_bot.js
++++ b/czituch_bot.js
+@@ -9358,7 +9358,22 @@
+ function uruchomTwitch(config) {
+   const client = new tmi.Client({
+     options: { debug: false },
+-    connection: { reconnect: true, secure: true, maxReconnectAttempts: Infinity, reconnectInterval: 30000 },
++    connection: {
++      reconnect: true,
++      secure: true,
++      maxReconnectAttempts: Infinity,
++      reconnectInterval: 5000,       // krótszy base — bot wraca po ~5s zamiast 30s
++      maxReconnectInterval: 30000,   // cap exponential backoff na 30s
++      onAuthenticationFailure: async () => {
++        // Wywoływane przez tmi.js gdy IRC dostanie NOTICE "Login authentication failed".
++        // Odswiezamy token i zwracamy nowe haslo — tmi.js uzyje go przy kolejnej probie.
++        console.warn(`[Twitch IRC] Auth failure — odswiezam token dla ${config.botKey}...`);
++        await odswiezTokenTwitchChat(config.botKey).catch(err =>
++          console.error(`[Twitch IRC] Blad odswiezania tokenu po auth failure:`, err.message)
++        );
++        return getTwitchChatToken(config.botKey) || config.token;
++      },
++    },
+     identity: {
+       username: config.botNick,
+       password: async () => getTwitchChatToken(config.botKey) || config.token,
+@@ -9374,6 +9389,9 @@
+   const joinTracker = createTwitchJoinTracker(config.obserwowaneKanaly);
+   let validationRetryTimer = null;
+   let periodicValidationRetryTimer = null;
++  let validationRetryCount = 0;
++  let periodicValidationRetryCount = 0;
++  const VALIDATION_RETRY_MAX_MS = 10 * 60 * 1000; // cap 10 min
+ 
+   const walidujTokenCzatu = async (allowRefreshRetry = true) => {
+     const tokenState = twitchChatTokeny[config.botKey];
+@@ -9434,28 +9452,37 @@
+ 
+   const obslugaBleduAuth = (err) => {
+     const tresc = (err && err.message) ? err.message : String(err);
++    // Auth failure (NOTICE "Login authentication failed") obsluguje teraz
++    // connection.onAuthenticationFailure — tutaj logujemy tylko inne bledy polaczenia.
+     console.error(`[Twitch] Blad polaczenia (${config.botNick}):`, tresc);
+-    const authFail = /login authentication failed|authentication failed|Improperly formatted auth/i.test(tresc);
+-    if (authFail) odswiezTokenTwitchChat(config.botKey).catch(() => {});
+   };
+ 
+   const zaplanujPonownaWalidacje = () => {
+     if (validationRetryTimer) return;
++    const delay = Math.min(30000 * Math.pow(2, validationRetryCount), VALIDATION_RETRY_MAX_MS);
++    validationRetryCount++;
++    console.log(`[Twitch OAuth] Zaplanowano ponowna walidacje za ${Math.round(delay / 1000)}s (proba ${validationRetryCount}).`);
+     validationRetryTimer = ustawTimeout(() => {
+       validationRetryTimer = null;
+-      uruchomPoWalidacji().catch(obslugaBleduAuth);
+-    }, 30000);
++      uruchomPoWalidacji()
++        .then(() => { validationRetryCount = 0; })
++        .catch(obslugaBleduAuth);
++    }, delay);
+     validationRetryTimer.unref?.();
+   };
+ 
+   const zaplanujPonownaWalidacjeOkresowa = () => {
+     if (periodicValidationRetryTimer) return;
++    const delay = Math.min(30000 * Math.pow(2, periodicValidationRetryCount), VALIDATION_RETRY_MAX_MS);
++    periodicValidationRetryCount++;
++    console.log(`[Twitch OAuth] Zaplanowano ponowna walidacje okresowa za ${Math.round(delay / 1000)}s (proba ${periodicValidationRetryCount}).`);
+     periodicValidationRetryTimer = ustawTimeout(async () => {
+       periodicValidationRetryTimer = null;
+       try {
+         await walidujTokenCzatu();
++        periodicValidationRetryCount = 0; // reset przy sukcesie
+       } catch (err) {
+-        console.error(`[Twitch OAuth] Ponowna walidacja okresowa nie powiodla sie: ${err.message}`);
++        console.error(`[Twitch OAuth] Ponowna walidacja okresowa nie powiodla sie (proba ${periodicValidationRetryCount}): ${err.message}`);
+         if (err.fatal) {
+           joinTracker.disconnected();
+           client.disconnect().catch(disconnectError => obslugaBleduAuth(disconnectError));
+@@ -9463,7 +9490,7 @@
+           zaplanujPonownaWalidacjeOkresowa();
+         }
+       }
+-    }, 30000);
++    }, delay);
+     periodicValidationRetryTimer.unref?.();
+   };
+ 
+@@ -9492,6 +9519,8 @@
+   client.on('connected', () => {
+     joinTracker.connected();
+     twitchChatTokeny[config.botKey].dead = false;
++    validationRetryCount = 0;
++    periodicValidationRetryCount = 0;
+     console.log(`[Twitch IRC] Uwierzytelniono polaczenie dla ${config.botNick}; oczekuje na potwierdzenie JOIN.`);
+ 
+     streamStart.twitch[config.kanal.toLowerCase()] = Date.now();
+@@ -9533,7 +9562,15 @@
+ 
+   client.on('notice', (channel, msgid) => {
+     // Nie zapisujemy tresci NOTICE ani wiadomosci czatu; msg-id wystarcza do diagnozy.
+-    console.warn(`[Twitch IRC] NOTICE na ${channel || 'serwerze'}: ${msgid || 'bez msg-id'}`);
++    if (msgid === 'msg_banned') {
++      console.error(`[Twitch IRC] Bot (${config.botNick}) zbanowany na ${channel}.`);
++    } else if (msgid === 'msg_channel_suspended') {
++      console.error(`[Twitch IRC] Kanal ${channel} jest zawieszony przez Twitch.`);
++    } else if (msgid === 'tos_ban') {
++      console.error(`[Twitch IRC] Konto bota (${config.botNick}) zbanowane przez ToS Twitcha.`);
++    } else {
++      console.warn(`[Twitch IRC] NOTICE na ${channel || 'serwerze'}: ${msgid || 'bez msg-id'}`);
++    }
+   });
