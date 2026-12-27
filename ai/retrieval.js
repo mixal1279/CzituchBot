@@ -1,6 +1,7 @@
 'use strict';
 
 const { buildRetrievalPlan: buildCoreRetrievalPlan } = require('./core');
+const { CAUSAL_EVIDENCE_RE, normalizujClaim } = require('./claimValidation');
 
 function selectRetrievalDomains({
   specializedDomains = null,
@@ -223,4 +224,80 @@ function selectGameSpecificRetrievalDomains(game, question = '', baseDomains = n
   return [...new Set([...base, ...additions])];
 }
 
-module.exports={decomposeQuestion,isMultiPartQuestion,extractCarryoverEntities,buildAdvancedRetrievalPlan,buildSupplementalRetrievalQuery,normalizeTranslatedSearchQuery,selectRetrievalQueries,selectRetrievalDomains,selectGameSpecificRetrievalDomains,initialRetrievalQueryLimit,shouldRunAdditionalRetrieval,rankRetrievalNeed,sourceDiversity,sourceQualityScore,normalizujToken};
+// Etap 3 naprawy AI: pytania „dlaczego" kończyły się abstynencją, bo pierwsza
+// runda retrieval zwracała ogólne biografie bez zdania łączącego przyczynę ze
+// skutkiem (why-001/why-002: retrievedEvidenceHasCausalSignal=false), a jedyne
+// uzupełniające wyszukiwanie działało dopiero po odrzuceniu odpowiedzi.
+// Sygnał przyczynowy liczymy tą samą listą markerów co walidator
+// (CAUSAL_EVIDENCE_RE), ale wymagamy, by zdanie z markerem dotyczyło encji
+// z pytania — obca relacja przyczynowa z innego wątku nie jest dowodem.
+function hasCausalEvidenceSignal(text, question = '') {
+  const material = String(text || '');
+  if (!material.trim()) return false;
+  const entities = extractCarryoverEntities(question)
+    .map(entity => normalizujClaim(entity))
+    .filter(entity => entity.length >= 3);
+  const sentences = material.split(/(?<=[.!?])\s+|\n+/).map(s => s.trim()).filter(Boolean);
+  return sentences.some(sentence => {
+    const normalized = normalizujClaim(sentence);
+    if (!CAUSAL_EVIDENCE_RE.test(normalized)) return false;
+    if (!entities.length) return true;
+    // Nazwa własna z polskiego pytania występuje w odmianie („Baronowi”),
+    // a źródło angielskie ma formę podstawową („Baron”) — dopasowanie po
+    // wspólnym prefiksie tokenu, nie po dokładnym substringu.
+    const sentenceTokens = normalized.split(/[^a-z0-9]+/).filter(token => token.length >= 4);
+    return entities.some(entity => normalized.includes(entity)
+      || entity.split(/\s+/).some(part => part.length >= 4
+        && sentenceTokens.some(token => {
+          const prefixLength = Math.min(5, part.length, token.length);
+          return prefixLength >= 4 && part.slice(0, prefixLength) === token.slice(0, prefixLength);
+        })));
+  });
+}
+
+// Zapytania drugiej rundy celują w strony questów/lore z motywacją postaci,
+// a nie w biografie: angielskie frazy przyczynowe + nazwy własne z pytania.
+function buildCausalSecondRoundQueries(question, routing = {}) {
+  const q = String(question || '').replace(/\s+/g, ' ').trim();
+  if (!q) return [];
+  const game = String(routing.resolved_entity?.game || routing.game || '').replace(/\s+/g, ' ').trim();
+  const normalizedGame = normalizujToken(game);
+  const entities = extractCarryoverEntities(q)
+    .filter(entity => normalizujToken(entity) !== normalizedGame
+      && !(normalizedGame && normalizedGame.includes(normalizujToken(entity))))
+    .slice(0, 3);
+  const anchor = [game, ...entities].filter(Boolean).join(' ');
+  if (!anchor) return [];
+  return unique([
+    `${anchor} why motivation reason quest wiki`,
+    `${anchor} quest walkthrough motivation agreement help lore`,
+  ]).map(query => query.slice(0, 300));
+}
+
+// Druga runda tylko warunkowo: pytanie przyczynowe + słaby/brak sygnału
+// przyczynowego + budżet wyszukiwań i czasu. Twardy limit: jedna runda,
+// jedno dodatkowe wyszukiwanie (cap podniesiony wyłącznie dla pytań why).
+function shouldRunCausalSecondRound({
+  causalQuestion = false,
+  evidenceText = '',
+  evidenceStatus = '',
+  question = '',
+  searchesUsed = 0,
+  maxSearches = 0,
+  remainingMs = 0,
+  alreadyRan = false,
+} = {}) {
+  if (!causalQuestion) return { run: false, reason: 'not_causal_question' };
+  if (alreadyRan) return { run: false, reason: 'already_ran' };
+  if (!(Number(searchesUsed) < Number(maxSearches))) return { run: false, reason: 'search_budget_exhausted' };
+  if (!Number.isFinite(remainingMs) || remainingMs < 20000) return { run: false, reason: 'insufficient_time_budget' };
+  const text = String(evidenceText || '');
+  if (!text.trim()) return { run: true, reason: 'empty_evidence' };
+  // Brakujący slot to relacja przyczyna -> skutek: słaby status evidence przy
+  // obecnym sygnale przyczynowym nie uzasadnia dodatkowego wyszukiwania.
+  if (hasCausalEvidenceSignal(text, question)) return { run: false, reason: 'causal_signal_present' };
+  if (evidenceStatus === 'weak') return { run: true, reason: 'weak_evidence' };
+  return { run: true, reason: 'no_causal_signal' };
+}
+
+module.exports={decomposeQuestion,isMultiPartQuestion,extractCarryoverEntities,buildAdvancedRetrievalPlan,buildSupplementalRetrievalQuery,normalizeTranslatedSearchQuery,selectRetrievalQueries,selectRetrievalDomains,selectGameSpecificRetrievalDomains,initialRetrievalQueryLimit,shouldRunAdditionalRetrieval,rankRetrievalNeed,sourceDiversity,sourceQualityScore,normalizujToken,hasCausalEvidenceSignal,buildCausalSecondRoundQueries,shouldRunCausalSecondRound};

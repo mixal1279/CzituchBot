@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createGroqCompletion, createGroqCompletionWithSchemaFallback, isGroqSchemaValidationError, awaitWithAbortTimeout, computeValidatorTimeout, computeValidatorReserveMs, computeGenerationTimeout, INITIAL_VALIDATOR_REPAIR_RESERVE_MS, shouldAttemptUnavailableRepair } = require('../ai/provider-runtime');
+const { createGroqCompletion, createGroqCompletionWithSchemaFallback, isGroqSchemaValidationError, awaitWithAbortTimeout, computeValidatorTimeout, computeValidatorReserveMs, computeGenerationTimeout, INITIAL_VALIDATOR_REPAIR_RESERVE_MS, REPAIR_GENERATION_MIN_BUDGET_MS, shouldAttemptUnavailableRepair } = require('../ai/provider-runtime');
 const { classifyFailure, shouldRetryFailure, nextFallbacks, selectRepairFallbacks, filterAvailableFallbacks, repairBudgetBlockReason, resetProviderQuotaCooldowns, markProviderQuota, isProviderQuotaBlocked, shouldBlockProviderQuotaWide, quotaCooldownMsFromError, retryAfterHint, configuredMaxFallbackSteps, shouldOpenQuotaCircuit } = require('../ai/fallback');
 
 test('Groq request body never contains signal; AbortSignal is passed in SDK transport options', async () => {
@@ -123,7 +123,7 @@ test('parent abort releases the pipeline when a provider ignores AbortSignal', a
 });
 
 test('unavailable-validator repair requires evidence, one attempt, and enough remaining time', () => {
-  assert.equal(INITIAL_VALIDATOR_REPAIR_RESERVE_MS, 10500);
+  assert.equal(INITIAL_VALIDATOR_REPAIR_RESERVE_MS, 20000);
   assert.equal(shouldAttemptUnavailableRepair({ remainingMs: 18000, hasEvidence: true, alreadyAttempted: false }), true);
   assert.equal(shouldAttemptUnavailableRepair({ remainingMs: 17999, hasEvidence: true, alreadyAttempted: false }), false);
   assert.equal(shouldAttemptUnavailableRepair({ remainingMs: 30000, hasEvidence: false, alreadyAttempted: false }), false);
@@ -155,6 +155,40 @@ test('initial validation can reserve one repair plus final validation budget', (
     reserveMs: 10500,
     minTimeoutMs: 2000,
   }), null, 'do not start a validator that would consume the protected tail reserve');
+});
+
+test('first-pass validation preserves repair generation plus revalidation budget (etap 1)', () => {
+  // Budżet benchmarku: 85 s na przypadek; po retrieval i generacji zostaje
+  // ~50 s. Walidator xKiro potrzebuje ~19 s, ale jego timeout nie może
+  // zjeść rezerwy na generację naprawczą (13.5 s) i rewalidację (6.5 s).
+  const remainingMs = 50000;
+  const reserveMs = computeValidatorReserveMs(remainingMs, 1, 4, INITIAL_VALIDATOR_REPAIR_RESERVE_MS);
+  assert.equal(reserveMs, 20000);
+  assert.ok(reserveMs >= REPAIR_GENERATION_MIN_BUDGET_MS + 6500);
+
+  const timeoutMs = computeValidatorTimeout(remainingMs, {
+    maxTimeoutMs: 45000,
+    reserveMs,
+    minTimeoutMs: 4000,
+  });
+  assert.equal(timeoutMs, 30000);
+  // Nawet gdy walidator zużyje cały timeout, zostaje budżet na naprawę
+  // i rewalidację.
+  assert.ok(remainingMs - timeoutMs >= REPAIR_GENERATION_MIN_BUDGET_MS + 6500);
+
+  // Druga opinia (slot 2) zachowuje tę samą rezerwę naprawczą.
+  assert.equal(computeValidatorReserveMs(31000, 2, 4, INITIAL_VALIDATOR_REPAIR_RESERVE_MS), 16000);
+  const secondOpinionTimeout = computeValidatorTimeout(31000, {
+    maxTimeoutMs: 12000,
+    reserveMs: computeValidatorReserveMs(31000, 2, 4, INITIAL_VALIDATOR_REPAIR_RESERVE_MS),
+    minTimeoutMs: 4000,
+  });
+  assert.equal(secondOpinionTimeout, 12000);
+
+  // Przy małym pozostałym czasie rezerwa schodzi do 10.5 s, żeby walidator
+  // w ogóle wystartował (regresja 40 s benchmarku z 2026-10).
+  assert.equal(computeValidatorReserveMs(15092, 1, 4, INITIAL_VALIDATOR_REPAIR_RESERVE_MS), 10500);
+  assert.equal(computeValidatorReserveMs(25000, 1, 4, INITIAL_VALIDATOR_REPAIR_RESERVE_MS), 10500);
 });
 
 test('validator timeout is capped and reserves time for fallback', () => {

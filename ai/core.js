@@ -461,7 +461,9 @@ function buildRetrievalPlan(question, routing = {}, options = {}) {
     // powiela treść pytania. Zastępujemy je krótkim, encyjnie zakotwiczonym
     // zapytaniem, które lepiej trafia w artykuły o konkretnych postaciach.
     const characterNames = requestedCharacters.slice(0, 4).map(entry => entry.name);
-    const topic = /\b(?:dlaczego|czemu|powod|przyczyn|why|reason|cause|motivation)\b/iu.test(q)
+    const topic = /\b(?:relacj\w*|zwi[aą]zk\w*|przyja[zź]\w*|wrog\w*|sojusz\w*|relationship|friend\w*|enem\w*|alliance|adopt\w*|przybran\w*|ojciec|matka|rodzic\w*)\b/iu.test(q)
+      ? 'relationship adoptive family story'
+      : /\b(?:dlaczego|czemu|powod|przyczyn|why|reason|cause|motivation)\b/iu.test(q)
       ? 'reason cause motivation story'
       : /\b(?:kiedy|when|rok|data|date|timeline)\b/iu.test(q)
         ? 'timeline date story'

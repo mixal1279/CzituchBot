@@ -80,3 +80,86 @@ test('semantic scope overgeneralization can receive an independent second opinio
 test('accepted results never trigger a second opinion', () => {
   assert.equal(czyWartoDrugaOpinieWalidatora({ status: 'accepted' }), false);
 });
+
+// --- Etap 1 naprawy AI (2026-12-21): drugie opinie przy zaliczonych bramkach ---
+
+function wsparcieUzyteczne(overrides = {}) {
+  return {
+    totalClaims: 3,
+    claimSupportUsableRate: 0.67,
+    claimSupportPassRate: 0.67,
+    verdictCounts: { entailed: 2, partial: 0, unsupported: 1, contradicted: 0, unverifiable: 0 },
+    claimSourceVerdictCounts: { supported: 2, partial: 0, contradicted: 0, not_enough_evidence: 0, unsupported_by_cited_source: 1 },
+    records: [
+      { claimIndex: 0, quoteVerified: true, verdict: 'entailed' },
+      { claimIndex: 1, quoteVerified: true, verdict: 'entailed' },
+      { claimIndex: 2, quoteVerified: true, verdict: 'unsupported' },
+    ],
+    ...overrides,
+  };
+}
+
+test('semantic rejection with deterministic gates passed receives a second opinion', () => {
+  const result = {
+    status: 'rejected',
+    reason: 'model uznał odpowiedź za niekompletną',
+    diagnostics: {
+      localRejectReasons: ['model_marked_incomplete', 'unsupported_claims_reported'],
+      claimSupport: wsparcieUzyteczne(),
+    },
+  };
+  assert.equal(czyWartoDrugaOpinieWalidatora(result), true);
+});
+
+test('coverage failure with usable claim support receives a second opinion (run 2026-12-21 pattern)', () => {
+  // Wzorzec z live benchmarku: pokrycie zależy od segmentacji claimów
+  // pierwszego walidatora; drugi walidator segmentuje od nowa i przechodzi
+  // ten sam lokalny kontrakt.
+  const result = {
+    status: 'rejected',
+    diagnostics: {
+      localRejectReasons: ['evidence_not_verified', 'answer_not_covered_by_claims', 'claims_too_coarse_for_answer'],
+      claimSupport: wsparcieUzyteczne(),
+    },
+  };
+  assert.equal(czyWartoDrugaOpinieWalidatora(result), true);
+});
+
+test('coverage failure without usable claim support still skips the second opinion', () => {
+  const result = {
+    status: 'rejected',
+    diagnostics: {
+      localRejectReasons: ['evidence_not_verified', 'answer_not_covered_by_claims', 'claims_too_coarse_for_answer'],
+      claimSupport: wsparcieUzyteczne({
+        claimSupportUsableRate: 0.33,
+        verdictCounts: { entailed: 1, partial: 0, unsupported: 2, contradicted: 0, unverifiable: 0 },
+        claimSourceVerdictCounts: { supported: 1, partial: 0, contradicted: 0, not_enough_evidence: 0, unsupported_by_cited_source: 2 },
+      }),
+    },
+  };
+  assert.equal(czyWartoDrugaOpinieWalidatora(result), false);
+});
+
+test('contradicted claim blocks the second opinion even with usable support elsewhere', () => {
+  const result = {
+    status: 'rejected',
+    diagnostics: {
+      localRejectReasons: ['evidence_not_verified'],
+      claimSupport: wsparcieUzyteczne({
+        verdictCounts: { entailed: 2, partial: 0, unsupported: 0, contradicted: 1, unverifiable: 0 },
+      }),
+    },
+  };
+  assert.equal(czyWartoDrugaOpinieWalidatora(result), false);
+});
+
+test('non-verbatim quote with usable support from other claims receives a second opinion', () => {
+  const result = {
+    status: 'rejected',
+    diagnostics: {
+      localRejectReasons: ['evidence_quote_not_exact'],
+      claimSupport: wsparcieUzyteczne(),
+    },
+  };
+  assert.equal(czyWartoDrugaOpinieWalidatora(result), true);
+});

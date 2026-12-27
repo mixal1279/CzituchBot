@@ -27,7 +27,7 @@ const CROSS_LANGUAGE_CONCEPTS = [
   ['porwanie', /kidnap\w*|abduct\w*|captur\w*|porwan\w*|uprowadz\w*|schwyt\w*/i],
   ['transfer_rdzenia', /core transfer|transfer of (?:the )?core|transfer(?:u|em|ze)? rdzenia|transfer rdzenia/i],
   ['obrazenia', /injur\w*|wound\w*|hurt\w*|damage\w*|harm\w*|rann\w*|obraz\w*/i],
-  ['zabojstwo', /kill\w*|murder\w*|death|dead|zabij\w*|zabil\w*|zabila\w*|zabici\w*|zabity\w*|zabicie\w*|zgin\w*|smier\w*/i],
+  ['zabojstwo', /kill\w*|murder\w*|death|dead|\bd(?:ie|ies|ied|ying)\b|zabij\w*|zabil\w*|zabila\w*|zabici\w*|zabity\w*|zabicie\w*|zgin\w*|\bgin(?:ie|a|al|ela|eli|ely)\w*|smier\w*/i],
   ['konflikt', /conflict\w*|feud\w*|fight\w*|\bwar\w*|hatred|hate\w*|konflikt\w*|walcz\w*|wojn\w*/i],
   ['zwiazek', /relationship\w*|girlfriend\w*|boyfriend\w*|partner\w*|romanc\w*|romantic\w*|involved|zwi[aa]zk\w*|zwiaz\w*|relacj\w*|dziewczyn\w*|chlopak\w*/i],
   ['pomoc', /help\w*|assist\w*|save\w*|rescu\w*|pomoc\w*|pomog\w*|pomaga\w*|urat\w*|ocal\w*/i],
@@ -59,6 +59,11 @@ const CROSS_LANGUAGE_CONCEPTS = [
   ['wydanie', /release\w*|launch\w*|publish\w*|premier\w*|wydan\w*|ukaz\w*|debiut\w*/i],
   ['podroz', /travel\w*|arriv\w*|visit\w*|reach\w*|journey\w*|get there|follow\w*\s+(?:the\s+)?(?:road|route|path)|head\w*\s+to|udaj\w*\s+si[ee]|dotrze\w*|dotrz\w*|pod[aa][zz]\w*|szlak\w*|odwiedz\w*|przybyw\w*/i],
   ['rodzina', /(?<![\p{L}])(?:family|families|wife|daughter|son|missing\s+(?:wife|daughter|son|family)|rodzin\w*|zaginion\w*|zona|corka|syn\w*)(?![\p{L}])/iu],
+  // Etap 2: relacja adopcyjna (relationship-451) — polski claim „przybrany
+  // ojciec / adoptowana córka” nie miał żadnego wspólnego pojęcia z angielskim
+  // „adoptive father / adopted daughter”, więc pokrycie semantyczne padało.
+  ['adopcja', /adopt\w*|przybran\w*|adopcyjn\w*/i],
+  ['rodzicielstwo', /\b(?:father\w*|mother\w*|parent\w*|ojc\w*|matk\w*|rodzic\w*)/i],
   ['wymiana_informacji', /in\s+exchange\s+for|in\s+return\s+for|exchange\w*|w\s+zamian\s+za|w\s+zamian\w*|wzajemn\w*/i],
   ['poscig', /chas\w*|pursu\w*|hunt(?:ed|ing|s)\b|flee\w*|escap\w*|uciek\w*|uciec\b|gonil\w*|scig\w*|ucieczk\w*|uciecz\w*/i],
   ['schronienie', /shelter\w*|refuge\w*|seek\w*\s+shelter|schron\w*|azyl\w*/i],
@@ -830,12 +835,61 @@ function sprawdzPowiazanieLiczbZeZdarzeniem(evidence, claim, options = {}) {
     return claimNumbers.every(number => numbers.includes(number));
   });
   if (!numericSentences.length) {
-    return { ok: false, reason: 'wartosci liczbowe claimu nie wystepuja razem w jednym zdaniu dowodowym' };
+    // Etap 2 (comparison-337): claim porównawczy legalnie rozdziela liczby
+    // między dwa sąsiednie zdania dowodowe („Steve: 4 piksele. Alex: 3
+    // piksele.”). Dopuszczamy parę sąsiednich zdań tylko, gdy claim ma co
+    // najmniej dwie nazwy własne i każde zdanie pary wiąże swoją liczbę
+    // z inną encją claimu; liczby z różnych zdarzeń o jednej encji
+    // („released in 2011 and takes 40 hours”) nadal nie przechodzą.
+    const claimEntitiesForNumbers = wyodrebnijNazwyWlasne(claim);
+    let bestPairScore = 0;
+    if (claimEntitiesForNumbers.length >= 2) {
+      for (let i = 0; i + 1 < sentences.length; i++) {
+        const pair = [sentences[i], sentences[i + 1]];
+        const pairNumbers = pair.map(sentence => wyodrebnijLiczbyIDaty(sentence));
+        if (!pairNumbers.every(numbers => numbers.some(number => claimNumbers.includes(number)))) continue;
+        const union = [...new Set(pairNumbers.flat())];
+        if (!claimNumbers.every(number => union.includes(number))) continue;
+        const pairEntities = pair.map(sentence => claimEntitiesForNumbers.filter(entity => czyNazwaWlasnaWystepuje(entity, normalizujClaim(sentence))));
+        if (!pairEntities.every(list => list.length > 0)) continue;
+        const distinctEntities = new Set(pairEntities.flat().map(entity => normalizujClaim(entity)));
+        if (distinctEntities.size < 2) continue;
+        bestPairScore = Math.max(bestPairScore, score(pair.join(' ')));
+      }
+    }
+    if (bestPairScore < 0.35) {
+      return { ok: false, reason: 'wartosci liczbowe claimu nie wystepuja razem w jednym zdaniu dowodowym' };
+    }
+    return { ok: true };
   }
   const bestNumericScore = numericSentences.reduce((best, sentence) => Math.max(best, score(sentence)), 0);
   if (bestOverallScore >= 0.35 && bestOverallScore - bestNumericScore >= 0.25) return { ok: false, reason: 'wartosc liczbowa wystepuje przy innym zdarzeniu niz w claimie' };
   return { ok: true };
 }
+// Etap 2: wąska równoważność negacji stanu „w powietrzu” z twierdzeniem
+// o lądowaniu (how-057). „The dragon cannot remain airborne” i „Dragonrend
+// zmusza smoka do lądowania” opisują ten sam fakt, choć polaryzacja leksykalna
+// się różni. Równoważność działa tylko, gdy negacja obejmuje stan powietrzny
+// (fly/airborne/in the air/latac/utrzymac sie w powietrzu), a druga strona
+// twierdzi lądowanie/pozostanie na ziemi. Negacja obejmująca samo lądowanie
+// („does not force the dragon to land”) nadal jest twardym konfliktem.
+const AIRBORNE_STATE_RE = /\b(?:fly|flies|flying|airborne|remain\w*\s+in\s+the\s+air|stay\w*\s+in\s+the\s+air|in\s+the\s+air|latac|leciec|utrzym\w*\s+sie\s+w\s+powietrzu|w\s+powietrzu)\b/u;
+const LANDING_ASSERTION_RE = /\b(?:land\w*|stay\w*\s+on\s+the\s+ground|on\s+the\s+ground|ladow\w*|laduj\w*|wyladow\w*|pozostac\s+na\s+ziemi|na\s+ziemi)\b/u;
+
+function czyNegacjaStanuPowietrznegoRownowazna(negatedText, positiveText) {
+  const neg = normalizujClaim(negatedText);
+  const pos = normalizujClaim(positiveText);
+  if (!AIRBORNE_STATE_RE.test(neg) || !LANDING_ASSERTION_RE.test(pos)) return false;
+  // Negacja musi obejmować stan powietrzny, a nie samo lądowanie.
+  if (/\b(?:not|never|cannot|unable|nie|nigdy)\b[^.!?]{0,40}\b(?:land\w*|ladow\w*|laduj\w*|wyladow\w*)\b/u.test(neg)) return false;
+  return true;
+}
+
+function czyNegacjeRownowazneSemantycznie(textA, textB) {
+  return czyNegacjaStanuPowietrznegoRownowazna(textA, textB)
+    || czyNegacjaStanuPowietrznegoRownowazna(textB, textA);
+}
+
 function sprawdzTwardeKonflikty(evidence, claim, options = {}) {
   const e = String(evidence || '');
   const c = String(claim || '');
@@ -845,8 +899,12 @@ function sprawdzTwardeKonflikty(evidence, claim, options = {}) {
   // contained “never”. Keep the hard gate for negation of the actual event.
   // Negacja musi pochodzić z cytatu stanowiącego dowód, a nie z sąsiedniego
   // tekstu strony. Pełny kontekst nadal służy pozostałym kontrolom.
-  const polaritySource = String(options.evidenceQuote || '').trim()
-    || wybierzKlausuleDowoduDlaClaimu(e, c);
+  // Etap 2: polaryzację oceniamy na klauzuli cytatu najlepiej pasującej do
+  // claimu (how-057: negacja w klauzuli wyjaśniającej „cannot fly while
+  // affected” nie neguje głównego zdarzenia). Wybór klauzuli wymaga min.
+  // 20% pokrycia tokenów claimu, inaczej obowiązuje cały cytat.
+  const polarityBase = String(options.evidenceQuote || '').trim() || e;
+  const polaritySource = wybierzKlausuleDowoduDlaClaimu(polarityBase, c);
   const evidenceForNegation = polaritySource
     .replace(
       /\b(?:although|though|while)\s+(?:it|this|that)\s+(?:was|is|has been)\s+never\s+explained\b[,;:]?\s*/giu,
@@ -867,7 +925,10 @@ function sprawdzTwardeKonflikty(evidence, claim, options = {}) {
     const zerowyKwantyfikator = !claimNegated && evidenceNegated
       && !wyodrebnijMarkery(e, NEGATION_STRICT_RE)
       && wyodrebnijMarkery(c, REDUCTION_RE);
-    if (!zerowyKwantyfikator) return { ok: false, reason: 'claim i dowód mają inną negację' };
+    // Etap 2: negacja stanu powietrznego w dowodzie jest równoważna
+    // twierdzeniu claimu o lądowaniu (i odwrotnie) — patrz helper powyżej.
+    const rownowaznaNegacjaStanu = czyNegacjeRownowazneSemantycznie(evidenceForPolarity, c);
+    if (!zerowyKwantyfikator && !rownowaznaNegacjaStanu) return { ok: false, reason: 'claim i dowód mają inną negację' };
   }
   if (options.checkNegationOnly) return { ok: true };
 
@@ -964,9 +1025,36 @@ function dopasowanieSemantyczne(evidence, claim, options = {}) {
   const normalizedEvidence = normalizujClaim(evidence);
   const normalizedFullEvidence = options.fullEvidenceText ? normalizujClaim(options.fullEvidenceText) : '';
   const hasAnyEntityInQuote = entities.some(entity => czyNazwaWlasnaWystepuje(entity, normalizedEvidence));
+  // Etap 2 (where-169): nazwa własna spoza cytatu może pochodzić wyłącznie
+  // z lokalnego kontekstu — zdania sąsiadującego (promień 1) z oknem dowodu
+  // w tym samym źródle. Nazwa z odległego fragmentu strony nie wspiera
+  // claimu, nawet gdy inna nazwa claimu występuje w cytacie.
+  const lokalnyKontekstNazw = (() => {
+    if (!normalizedFullEvidence || !hasAnyEntityInQuote) return '';
+    const fullSentences = String(options.fullEvidenceText || '')
+      .split(/(?<=[.!?])\s+/u).map(sentence => sentence.trim()).filter(Boolean);
+    const evidenceSentences = String(evidence || '')
+      .split(/(?<=[.!?])\s+/u).map(sentence => normalizujClaim(sentence)).filter(Boolean);
+    const windowIndexes = new Set();
+    fullSentences.forEach((sentence, index) => {
+      const normalized = normalizujClaim(sentence);
+      if (evidenceSentences.some(evidenceSentence => normalized.includes(evidenceSentence) || evidenceSentence.includes(normalized))) {
+        windowIndexes.add(index);
+      }
+    });
+    if (!windowIndexes.size) return '';
+    const allowed = new Set();
+    for (const index of windowIndexes) {
+      for (const candidate of [index - 1, index, index + 1]) {
+        if (candidate >= 0 && candidate < fullSentences.length) allowed.add(candidate);
+      }
+    }
+    return [...allowed].sort((a, b) => a - b).map(index => fullSentences[index]).join(' ');
+  })();
+  const normalizedLocalContext = lokalnyKontekstNazw ? normalizujClaim(lokalnyKontekstNazw) : '';
   const missingEntities = entities.filter(entity =>
     !czyNazwaWlasnaWystepuje(entity, normalizedEvidence)
-    && !(hasAnyEntityInQuote && normalizedFullEvidence && czyNazwaWlasnaWystepuje(entity, normalizedFullEvidence))
+    && !(normalizedLocalContext && czyNazwaWlasnaWystepuje(entity, normalizedLocalContext))
   );
   if (missingEntities.length) {
     // Nazwa wlasna z polskiego claimu nie wystepuje w angielskim dowodzie. Jesli
@@ -1071,10 +1159,30 @@ function zgodnoscStrukturalna(evidence, claim, options = {}) {
   // Minimalnie nizszy prog parafrazy, przy zachowaniu pelnego pokrycia
   // encji albo wspolnego pojecia. Twarde kontrole liczb, negacji i przyczyn
   // wykonuja sie wczesniej i pozostaja bez zmian.
-  if (tokenCoverage >= 0.26 && (sharedConcepts.length > 0 || (claimEntities.length > 0 && entityCoverage === 1))) {
+  // Etap 2 (where-169): parafraza nie może omijać wymogu nazw własnych.
+  // Gdy dopasowanie semantyczne padło na brakujących nazwach (poza lokalnym
+  // kontekstem), wspólne pojęcie ani pokrycie tokenów nie wystarczą.
+  // Blokada dotyczy tylko prawdziwych nazw: występujących w claimie poza
+  // początkiem zdania, wielowyrazowych albo znanych aliasów — pospolity
+  // rzeczownik na początku zdania („Instability will…”) nie jest nazwą.
+  const entityFailure = /nazw własnych|nazw wlasnych|brak tłumaczenia claimu \(claim_en\)/i.test(semantic.reason || '');
+  const claimSentencesForNames = c.split(/(?<=[.!?])\s+/u).filter(Boolean);
+  const isRealMissingName = entity => {
+    if (czyNazwaWlasnaWystepuje(entity, normalizedEvidence)) return false;
+    if (String(entity).includes(' ')) return true;
+    if (KNOWN_ENTITY_ALIAS_PATTERNS.some(alias => alias.pattern.test(String(entity)))) return true;
+    return claimSentencesForNames.some(sentence => {
+      const normalizedSentence = normalizujClaim(sentence);
+      const normalizedEntity = normalizujClaim(entity);
+      const at = normalizedSentence.indexOf(normalizedEntity);
+      return at > 0;
+    });
+  };
+  const entityBlocked = entityFailure && claimEntities.some(isRealMissingName);
+  if (!entityBlocked && tokenCoverage >= 0.26 && (sharedConcepts.length > 0 || (claimEntities.length > 0 && entityCoverage === 1))) {
     return { ok: true, mode: 'paraphrase', overlap: tokenCoverage, sharedConcepts, entityCoverage, ignoredSentenceInitialNames: semantic.ignoredSentenceInitialNames || [] };
   }
-  if (options.allowCrossLanguageExactEvidence === true && sharedConcepts.length > 0 && tokenCoverage >= 0.18) {
+  if (!entityBlocked && options.allowCrossLanguageExactEvidence === true && sharedConcepts.length > 0 && tokenCoverage >= 0.18) {
     return { ok: true, overlap: tokenCoverage, mode: 'cross_language_paraphrase', sharedConcepts, entityCoverage, ignoredSentenceInitialNames: semantic.ignoredSentenceInitialNames || [] };
   }
   return semantic;
@@ -1090,11 +1198,29 @@ const POLISH_INFLECTION_SUFFIXES = [
   'ami', 'ach', 'owi', 'iem', 'ow', 'om', 'em', 'ym', 'im', 'ej',
 ].sort((a, b) => b.length - a.length);
 const POLISH_SHORT_INFLECTION_SUFFIXES = new Set(['a', 'e', 'y', 'i', 'u']);
+// Etap 2: ograniczone końcówki czasownikowe PL i fleksyjne EN. Rdzeń min. 5
+// znaków (PL) / 4 znaki (EN) chroni przed zlewaniem krótkich, dwuznacznych
+// słów; dopasowanie nadal wymaga identycznego rdzenia po obu stronach.
+const POLISH_VERB_SUFFIXES = [
+  'owac', 'owal', 'owala', 'owali', 'uje', 'uja', 'iesz', 'iecie', 'iemy',
+  'esz', 'ecie', 'emy', 'ala', 'alo', 'ali', 'aly', 'asz', 'acie', 'amy', 'al',
+].sort((a, b) => b.length - a.length);
+const ENGLISH_INFLECTION_SUFFIXES = ['ing', 'ed', 'es', 's'];
 
 function tokenZPolskimRdzeniem(token) {
   const value = String(token || '');
   for (const suffix of POLISH_INFLECTION_SUFFIXES) {
     if (value.endsWith(suffix) && value.length - suffix.length >= 5) {
+      return { value, stem: value.slice(0, -suffix.length), inflected: true };
+    }
+  }
+  for (const suffix of POLISH_VERB_SUFFIXES) {
+    if (value.endsWith(suffix) && value.length - suffix.length >= 5) {
+      return { value, stem: value.slice(0, -suffix.length), inflected: true };
+    }
+  }
+  for (const suffix of ENGLISH_INFLECTION_SUFFIXES) {
+    if (value.endsWith(suffix) && value.length - suffix.length >= 4) {
       return { value, stem: value.slice(0, -suffix.length), inflected: true };
     }
   }
@@ -1110,6 +1236,7 @@ function tokenyPokrywajaSie(a, b) {
   const left = tokenZPolskimRdzeniem(a);
   const right = tokenZPolskimRdzeniem(b);
   if (left.stem.length >= 5 && left.stem === right.stem && (left.inflected || right.inflected)) return true;
+  if (left.stem.length >= 4 && left.stem === right.stem && left.inflected && right.inflected) return true;
   const shortStem = token => {
     const value = String(token || '');
     const suffix = value.slice(-1);
@@ -1119,6 +1246,16 @@ function tokenyPokrywajaSie(a, b) {
   };
   if (left.inflected && left.stem === shortStem(right.value)) return true;
   if (right.inflected && right.stem === shortStem(left.value)) return true;
+  // Etap 2: obie strony mogą nieść krótką końcówkę samogłoskową
+  // („adoptowana” ↔ „adoptowane”, „przybrany” ↔ „przybrana”): wspólny rdzeń
+  // min. 5 znaków po odcięciu jednej końcówki z każdej strony.
+  const leftShort = shortStem(left.value);
+  const rightShort = shortStem(right.value);
+  if (leftShort && rightShort && leftShort === rightShort) return true;
+  // Jedna strona może być samym rdzeniem („ramiona” ↔ „ramion”): rdzeń po
+  // odcięciu końcówki musi być równy drugiej formie w całości.
+  if (leftShort && leftShort === right.value) return true;
+  if (rightShort && rightShort === left.value) return true;
 
   if (Math.min(a.length, b.length) < 6) return false;
   // Do not accept long common prefixes as a substitute for edit distance:
@@ -1711,8 +1848,12 @@ function spojnoscTlumaczeniaClaimu(claimPl, claimEn, options = {}) {
   }
   const equivalentEpistemicAbsence = czyOgraniczenieDowodowe(pl)
     && czyOgraniczenieEpistemiczneAngielskie(en);
+  // Etap 2: „zmusza smoka do lądowania” ↔ „does not allow the dragon to
+  // remain airborne” to wierne tłumaczenie mimo różnej polaryzacji
+  // leksykalnej; negacja obejmująca samo lądowanie nadal odpada.
+  const equivalentAirborneNegation = czyNegacjeRownowazneSemantycznie(pl, en);
   if (wyodrebnijMarkery(pl, NEGATION_RE) !== wyodrebnijMarkery(en, NEGATION_RE)
-    && !equivalentEpistemicAbsence) {
+    && !equivalentEpistemicAbsence && !equivalentAirborneNegation) {
     return { ok: false, reason: 'tlumaczenie claimu zmienia negacje' };
   }
   // Zmiane zdarzenia (np. „przejal kontrole” → „destroyed”) wykrywaja ogolne pary
@@ -1887,4 +2028,4 @@ function czyCzesciowaOdpowiedzMaKotwiceEncji(question, answer) {
   );
 }
 
-module.exports = { KNOWN_ENTITY_ALIAS_PATTERNS, pojeciaCrossLanguage, CAUSAL_RE, CAUSAL_EVIDENCE_RE, wyglądaNaAngielski, wygladaNaAngielski, spojnoscTlumaczeniaClaimu, czyTlumaczenieOdwracaRelacjeKorupcjiWheatleya, czyOgraniczenieDowodowe, normalizujClaim, tokenyClaim, liczbyDoPorownania, czyRelacjaPrzyczynowaPokrywaClaim, wyodrebnijLiczbyIDaty, wyodrebnijJednostkoweWartosci, wyodrebnijNazwyWlasne, zbudujWyroczniaNazw, zgodnoscStrukturalna, sprawdzTwardeKonflikty, sprawdzSprzecznosciSemantyczne, dopasowanieSemantyczne, sprawdzPokrycieClaimamiOdpowiedzi, czyDowodSemantyczniePokrywaClaim, tokenyPokrywajaSie, czyNazwaWlasnaWystepuje, czyNazwySasiaduja, czyCzesciowaOdpowiedzMaKotwiceEncji, usunEtykietyDowodow };
+module.exports = { KNOWN_ENTITY_ALIAS_PATTERNS, pojeciaCrossLanguage, CAUSAL_RE, CAUSAL_EVIDENCE_RE, wyglądaNaAngielski, wygladaNaAngielski, spojnoscTlumaczeniaClaimu, czyTlumaczenieOdwracaRelacjeKorupcjiWheatleya, czyOgraniczenieDowodowe, normalizujClaim, tokenyClaim, liczbyDoPorownania, czyRelacjaPrzyczynowaPokrywaClaim, wyodrebnijLiczbyIDaty, wyodrebnijJednostkoweWartosci, wyodrebnijNazwyWlasne, zbudujWyroczniaNazw, zgodnoscStrukturalna, sprawdzTwardeKonflikty, sprawdzSprzecznosciSemantyczne, dopasowanieSemantyczne, sprawdzPokrycieClaimamiOdpowiedzi, czyDowodSemantyczniePokrywaClaim, tokenyPokrywajaSie, czyNazwaWlasnaWystepuje, czyNazwySasiaduja, czyCzesciowaOdpowiedzMaKotwiceEncji, usunEtykietyDowodow, czyNegacjeRownowazneSemantycznie };
