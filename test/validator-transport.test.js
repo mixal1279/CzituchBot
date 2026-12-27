@@ -342,6 +342,35 @@ test('xKiro odróżnia niepoprawny JSON odpowiedzi HTTP od pustego contentu mode
   assert.match(result.reason, /niepoprawny JSON w odpowiedzi HTTP/);
 });
 
+test('xKiro validator ratuje werdykt z przecinkami na końcu i surową nową linią w reason', async () => {
+  hooks.KONFIGURACJA.xkiroKey = 'test-xkiro-key';
+  hooks.KONFIGURACJA.xkiroValidatorModel = 'mistralai/mistral-medium-3.5';
+  const broken = JSON.stringify(VALID_VERDICT)
+    .replace('"The claim is supported by the source."', '"The claim is supported\nby the source."')
+    .replace(/}$/, ',}');
+  mockFetch(async () => jsonResponse({
+    model: 'mistralai/mistral-medium-3.5',
+    choices: [{ finish_reason: 'stop', message: { content: broken } }],
+  }));
+
+  const result = await hooks.walidujOdpowiedzXKiro('generic', QUESTION, ANSWER, EVIDENCE, 'test-xkiro-json-repair');
+  assert.equal(result.status, 'accepted');
+});
+
+test('xKiro validator ratuje werdykt ucięty na limicie tokenów po kompletnym claimie', async () => {
+  hooks.KONFIGURACJA.xkiroKey = 'test-xkiro-key';
+  hooks.KONFIGURACJA.xkiroValidatorModel = 'mistralai/mistral-medium-3.5';
+  const full = JSON.stringify(VALID_VERDICT);
+  const truncated = full.slice(0, full.indexOf(']}'));
+  mockFetch(async () => jsonResponse({
+    model: 'mistralai/mistral-medium-3.5',
+    choices: [{ finish_reason: 'length', message: { content: truncated } }],
+  }));
+
+  const result = await hooks.walidujOdpowiedzXKiro('generic', QUESTION, ANSWER, EVIDENCE, 'test-xkiro-json-truncated-repair');
+  assert.equal(result.status, 'accepted');
+});
+
 test('xKiro validator preserves daily free-token exhaustion details when setting 429 cooldown', async () => {
   hooks.KONFIGURACJA.xkiroKey = 'test-xkiro-key';
   hooks.KONFIGURACJA.xkiroValidatorModel = 'cohere/command-a-reasoning';

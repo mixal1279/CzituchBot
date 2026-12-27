@@ -21,6 +21,113 @@ const INTENT_REQUIREMENTS = Object.freeze({
   web_fact: ['entity_context'],
 });
 
+// Etap 3 naprawy AI (gold facts): każdy slot pytania rozkładamy na konkretne
+// elementy pokrycia, które generator dostaje jako jawną checklistę, a bramka
+// kompletności i prompt naprawczy nazywają po imieniu. Luki z live benchmarków
+// (brak nazwanej lokacji, liczby, tożsamości definiującej, przyczyny) brały się
+// stąd, że plan mówił tylko „pokryj: where, entity_context”, bez wskazania,
+// jaki typ faktu ma się znaleźć w odpowiedzi.
+const FACT_CHECKLIST_TEMPLATES = Object.freeze({
+  entity_context: [
+    { id: 'entity_named', label: 'nazwij wprost encję/grę, o którą pyta użytkownik', factTypes: ['proper_noun'] },
+  ],
+  who: [
+    { id: 'who_identity', label: 'podaj definiującą tożsamość/status postaci (np. wampirzy pomiot), nie tylko rasę lub klasę', factTypes: ['identity'] },
+    { id: 'who_role', label: 'podaj rolę lub relację postaci (np. towarzysz, antagonista)', factTypes: ['role', 'relationship'] },
+  ],
+  where: [
+    { id: 'where_place', label: 'podaj nazwane miejsce docelowe (nazwa własna lokacji)', factTypes: ['proper_noun', 'location'] },
+    { id: 'where_landmark', label: 'podaj precyzyjny punkt orientacyjny (ruiny, budowla, obiekt), jeśli źródła go potwierdzają', factTypes: ['proper_noun', 'landmark'] },
+  ],
+  location: [
+    { id: 'where_place', label: 'podaj nazwane miejsce docelowe (nazwa własna lokacji)', factTypes: ['proper_noun', 'location'] },
+  ],
+  when: [
+    { id: 'when_moment', label: 'podaj datę/moment albo potwierdzony zakres czasu (np. po jakim wydarzeniu), bez zdań o braku danych w źródłach', factTypes: ['date', 'number_range'] },
+  ],
+  quantity: [
+    { id: 'quantity_value', label: 'podaj konkretną liczbę z jednostką; przy wartości zmiennej podaj zakres z liczbami', factTypes: ['number', 'unit', 'number_range'] },
+  ],
+  comparison: [
+    { id: 'comparison_both', label: 'nazwij obie porównywane rzeczy i opisz każdą z osobna', factTypes: ['proper_noun'] },
+    { id: 'comparison_difference', label: 'podaj konkretną różnicę; jeśli źródła podają liczby (np. piksele), przytocz je dla obu stron', factTypes: ['difference', 'number'] },
+  ],
+  steps: [
+    { id: 'steps_tool', label: 'nazwij wymaganą zdolność/narzędzie/przedmiot po nazwie własnej, jeśli źródła ją podają', factTypes: ['proper_noun', 'ability'] },
+    { id: 'steps_sequence', label: 'podaj kolejność kroków wprost (najpierw/potem), wyłącznie ze źródeł', factTypes: ['sequence'] },
+  ],
+  how: [
+    { id: 'how_mechanism', label: 'wyjaśnij mechanizm działania, nie tylko sam fakt', factTypes: ['mechanism'] },
+  ],
+  outcome: [
+    { id: 'outcome_event', label: 'podaj, co się stało, nazywając podmiot zdarzenia po nazwie własnej', factTypes: ['event', 'proper_noun'] },
+  ],
+  relationship: [
+    { id: 'relationship_type', label: 'nazwij typ relacji wprost (np. przybrany ojciec, towarzysz, wróg)', factTypes: ['relationship'] },
+    { id: 'relationship_both', label: 'nazwij obie osoby relacji po nazwach własnych', factTypes: ['proper_noun'] },
+  ],
+  why: [
+    { id: 'why_event', label: 'nazwij wydarzenie/decyzję, o której przyczynę pyta użytkownik, wraz z osobami po nazwach własnych', factTypes: ['event', 'proper_noun'] },
+    { id: 'why_cause', label: 'podaj przyczynę lub motyw wyłącznie z dowodu, który wprost łączy przyczynę ze skutkiem', factTypes: ['cause', 'motive'] },
+  ],
+  causal_explanation: [
+    { id: 'why_cause', label: 'podaj przyczynę lub motyw wyłącznie z dowodu, który wprost łączy przyczynę ze skutkiem', factTypes: ['cause', 'motive'] },
+  ],
+  clause_coverage: [
+    { id: 'clause_each', label: 'odpowiedz na każdą część pytania z osobna', factTypes: ['clause'] },
+  ],
+});
+
+function buildFactChecklist(slots) {
+  const items = [];
+  const byId = new Map();
+  for (const slot of slots || []) {
+    for (const template of FACT_CHECKLIST_TEMPLATES[slot] || []) {
+      const existing = byId.get(template.id);
+      if (existing) {
+        // Ten sam element pokrycia może należeć do dwóch slotów (np. przyczyna
+        // dla why i causal_explanation) — bramka braków ma go nazwać raz.
+        if (!existing.slots.includes(slot)) existing.slots.push(slot);
+        continue;
+      }
+      const item = { ...template, slot, slots: [slot], factTypes: [...template.factTypes] };
+      byId.set(template.id, item);
+      items.push(item);
+    }
+  }
+  return items;
+}
+
+function describeMissingCoverage(plan, missingIds) {
+  const missing = new Set(Array.isArray(missingIds) ? missingIds : []);
+  if (!missing.size) return [];
+  const checklist = Array.isArray(plan?.factChecklist) ? plan.factChecklist : [];
+  const itemSlots = item => (Array.isArray(item.slots) && item.slots.length ? item.slots : [item.slot]);
+  const labels = checklist
+    .filter(item => itemSlots(item).some(slot => missing.has(slot)))
+    .map(item => item.label);
+  // Sloty bez szablonu checklisty nazywamy wprost, żeby prompt naprawczy
+  // nigdy nie wracał do generycznego „popraw odpowiedź”.
+  for (const id of missing) {
+    if (!checklist.some(item => itemSlots(item).includes(id))) labels.push(`pokryj element pytania: ${id}`);
+  }
+  return [...new Set(labels)];
+}
+
+// Prompt naprawczy celowany w konkretne braki pokrycia (etap 3): wymienia
+// brakujące elementy checklisty i wymaga uzupełnienia wyłącznie ze źródeł,
+// a przy częściowym sygnale w źródłach — odpowiedzi częściowej zamiast odmowy.
+function buildCoverageRepairFeedback(plan, missingIds) {
+  const labels = describeMissingCoverage(plan, missingIds);
+  if (!labels.length) return '';
+  return [
+    'BRAKUJĄCE ELEMENTY POKRYCIA PYTANIA — uzupełnij dokładnie te punkty:',
+    ...labels.map((label, index) => `${index + 1}. ${label}.`),
+    'Każdy brakujący element uzupełnij wyłącznie na podstawie DANYCH REFERENCYJNYCH i zweryfikowanych candidate evidence; nie zgaduj brakujących nazw, liczb ani przyczyn.',
+    'Jeśli źródła potwierdzają tylko część brakujących elementów, odpowiedz częściowo: podaj wyłącznie potwierdzone fakty, bez zdań o braku danych w źródłach (niepotwierdzone punkty pomiń). Nie odmawiaj odpowiedzi w całości, gdy źródła zawierają choćby częściowy sygnał; odmowa jest dozwolona tylko przy faktycznie pustych źródłach.',
+  ].join('\n');
+}
+
 function normalize(value) {
   return String(value || '')
     .toLocaleLowerCase('pl-PL')
@@ -82,6 +189,12 @@ function buildAnswerPlan(question, routing = {}) {
     required: true,
     reason: slot === 'clause_coverage' ? 'multiple_question_clauses' : (matched.includes(slot) ? 'question_signal' : 'intent_contract'),
   }));
+  const factChecklist = buildFactChecklist([...slots]);
+  const factChecklistInstruction = factChecklist.length
+    ? ' CHECKLISTA FAKTÓW — odpowiedź ma pokryć każdy punkt, o ile źródła go potwierdzają: '
+      + factChecklist.map((item, index) => `${index + 1}) ${item.label}`).join('; ')
+      + '. Punktu bez pokrycia w źródłach nie zgaduj: pomiń go i krótko zaznacz brak potwierdzenia, zamiast odmawiać całej odpowiedzi.'
+    : '';
   const loreEvidenceGuidance = routing.is_lore
     ? 'W odpowiedzi o lore bezwzględnie rozdzielaj status epistemiczny informacji. Fakt kanoniczny przedstawiaj jako kanon tylko wtedy, gdy dostępny materiał wyraźnie potwierdza go jako oficjalną treść świata gry; GameLore i inne wiki społecznościowe traktuj jako źródła wtórne, a nie automatyczny dowód kanoniczności; samo zdanie wiki „official canon” nie zastępuje potwierdzenia na oficjalnej domenie wydawcy lub twórców. Status kanoniczny lub niekanoniczny przypisuj tylko na podstawie źródła pierwotnego, a jeśli go brak, zaznacz, że status nie został niezależnie potwierdzony. Interpretację oznaczaj wprost jako interpretację. Teorię fanowską nazywaj teorią fanowską i nigdy nie przedstawiaj jej jako wydarzenia kanonicznego. Informację niepotwierdzoną oznacz jako niepotwierdzoną. Jeśli materiał nie zawiera odpowiedzi, powiedz, że brakuje danych. Jeśli źródła opisują sprzeczne wersje, wskaż rozbieżność i nie wybieraj arbitralnie; preferuj źródła oficjalne tylko wtedy, gdy ich status i treść są jednoznaczne. Nie wyprowadzaj kanonu z popularności teorii ani z samego faktu, że wiki zawiera daną informację.'
     : '';
@@ -116,6 +229,7 @@ function buildAnswerPlan(question, routing = {}) {
     entity: routing.entity || routing.resolved_entity?.name || null,
     game: routing.game || routing.resolved_entity?.game || null,
     requirements,
+    factChecklist,
     clauses,
     complexity: requirements.length >= 4 || clauses.length >= 2
       ? 'high'
@@ -123,7 +237,7 @@ function buildAnswerPlan(question, routing = {}) {
     causalQuestion,
     quantityMayBeVariable,
     instruction: requirements.length
-      ? 'Odpowiedź musi pokryć: ' + requirements.map(r => r.id).join(', ') + '. Każde zdanie faktograficzne ma być atomowym claimem opartym na jednym zweryfikowanym fragmencie evidence. Dla pytania „dlaczego/czemu” oddziel fakt od przyczyny: podaj przyczynę tylko wtedy, gdy konkretny evidence quote wyraźnie łączy przyczynę ze skutkiem. Nie traktuj kolejności wydarzeń jako przyczynowości. Jeśli źródło jawnie podaje motyw lub cel działania (np. próbę upokorzenia), podaj ten motyw wprost i nie zastępuj go domniemaną przyczyną z sąsiednich zdań. Nie zamieniaj celu działania na przyczynę zdarzenia. Jeśli brak takiego dowodu, powiedz wprost, że źródła nie potwierdzają przyczyny.' + (responseShapeGuidance ? ' ' + responseShapeGuidance : '') + (loreEvidenceGuidance ? ' ' + loreEvidenceGuidance : '')
+      ? 'Odpowiedź musi pokryć: ' + requirements.map(r => r.id).join(', ') + '.' + factChecklistInstruction + ' Każde zdanie faktograficzne ma być atomowym claimem opartym na jednym zweryfikowanym fragmencie evidence. Dla pytania „dlaczego/czemu” oddziel fakt od przyczyny: podaj przyczynę tylko wtedy, gdy konkretny evidence quote wyraźnie łączy przyczynę ze skutkiem. Nie traktuj kolejności wydarzeń jako przyczynowości. Jeśli źródło jawnie podaje motyw lub cel działania (np. próbę upokorzenia), podaj ten motyw wprost i nie zastępuj go domniemaną przyczyną z sąsiednich zdań. Nie zamieniaj celu działania na przyczynę zdarzenia. Jeśli brak takiego dowodu, powiedz wprost, że źródła nie potwierdzają przyczyny.' + (responseShapeGuidance ? ' ' + responseShapeGuidance : '') + (loreEvidenceGuidance ? ' ' + loreEvidenceGuidance : '')
       : 'Odpowiedz bezpośrednio i nie dodawaj niepotwierdzonych faktów.' + (responseShapeGuidance ? ' ' + responseShapeGuidance : '') + (loreEvidenceGuidance ? ' ' + loreEvidenceGuidance : ''),
   };
 }
@@ -238,7 +352,7 @@ function coversQuestionClauses(answer, clauses) {
 
 function assessAnswerCompleteness(answer, plan) {
   if (!plan || !Array.isArray(plan.requirements) || !plan.requirements.length) {
-    return { ok: true, score: 1, missing: [], checked: [] };
+    return { ok: true, score: 1, missing: [], missingDetails: [], checked: [] };
   }
   const signals = extractAnswerSignals(answer);
   const checked = [];
@@ -267,8 +381,21 @@ function assessAnswerCompleteness(answer, plan) {
     ok: missing.length === 0,
     score: Number(score.toFixed(3)),
     missing,
+    // Konkretne etykiety braków z checklisty faktów — prompt naprawczy ma
+    // nazywać brakujący element, a nie tylko slot (etap 3).
+    missingDetails: missing.map(id => ({
+      id,
+      labels: describeMissingCoverage(plan, [id]),
+    })),
     checked,
   };
 }
 
-module.exports = { buildAnswerPlan, extractAnswerSignals, assessAnswerCompleteness };
+module.exports = {
+  buildAnswerPlan,
+  buildFactChecklist,
+  describeMissingCoverage,
+  buildCoverageRepairFeedback,
+  extractAnswerSignals,
+  assessAnswerCompleteness,
+};

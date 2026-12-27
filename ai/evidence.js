@@ -246,6 +246,161 @@ function quoteExists(sourceContent, quote) {
   return Boolean(q && q.length >= 3 && sourceSegments.some(source => source.includes(q)));
 }
 
+// ---------------------------------------------------------------------------
+// Bounded fuzzy quote verification (etap 2 naprawy AI).
+//
+// Model quotes sometimes paraphrase inflection or punctuation instead of
+// copying the source verbatim (benchmark comparison-337). A fuzzy binding is
+// accepted ONLY when a contiguous window of 1-3 consecutive source sentences
+// contains the quote's tokens in order, where every matched token pair is
+// explainable by inflection (PL/EN suffix stripping with a minimum stem) or
+// a single typo, every numeric token matches exactly, and every unmatched
+// quote token is a short function word. Fabricated content words, changed
+// numbers, reordered claims, or quotes stitched from distant fragments fail.
+// The matched verbatim source window replaces the model quote downstream, so
+// negation/number/entity hard gates always run on real source text.
+const FUZZY_QUOTE_MIN_TOKENS = 4;
+const FUZZY_QUOTE_MIN_COVERAGE = 0.85;
+const FUZZY_QUOTE_MAX_WINDOW_SENTENCES = 3;
+const FUZZY_QUOTE_MAX_WINDOW_RATIO = 1.6;
+const FUZZY_QUOTE_MAX_WINDOW_SLACK = 6;
+const FUZZY_FUNCTION_WORDS = new Set([
+  'the', 'a', 'an', 'of', 'to', 'in', 'on', 'at', 'is', 'are', 'was', 'were',
+  'and', 'or', 'as', 'by', 'for', 'with', 'that', 'this', 'it', 'its', 'be',
+  'w', 'z', 'ze', 'na', 'do', 'i', 'a', 'o', 'u', 'po', 'za', 'od', 'jest',
+  'sa', 'sie', 'nie', 'to', 'jak', 'oraz', 'przez', 'dla', 'jego', 'jej',
+]);
+const FUZZY_PL_SUFFIXES = [
+  'owego', 'owych', 'owymi', 'owej', 'iego', 'iemu', 'owie', 'ami', 'ach',
+  'owi', 'iem', 'owac', 'owal', 'owala', 'owali', 'uje', 'uja', 'iesz',
+  'iecie', 'iemy', 'esz', 'ecie', 'emy', 'ala', 'alo', 'ali', 'aly', 'asz',
+  'acie', 'amy', 'ow', 'om', 'em', 'ym', 'im', 'ej', 'al',
+].sort((a, b) => b.length - a.length);
+const FUZZY_EN_SUFFIXES = ['ing', 'ed', 'es', 's'];
+
+function fuzzyTokenStem(token) {
+  const value = String(token || '');
+  for (const suffix of FUZZY_PL_SUFFIXES) {
+    if (value.endsWith(suffix) && value.length - suffix.length >= 5) {
+      return value.slice(0, -suffix.length);
+    }
+  }
+  for (const suffix of FUZZY_EN_SUFFIXES) {
+    if (value.endsWith(suffix) && value.length - suffix.length >= 4) {
+      return value.slice(0, -suffix.length);
+    }
+  }
+  if (/[aeiouy]$/.test(value) && value.length - 1 >= 5) return value.slice(0, -1);
+  return value;
+}
+
+const FUZZY_NUMBER_WORDS = new Map(Object.entries({
+  zero: '0', one: '1', two: '2', three: '3', four: '4', five: '5', six: '6',
+  seven: '7', eight: '8', nine: '9', ten: '10', eleven: '11', twelve: '12',
+  jeden: '1', jedna: '1', jedno: '1', dwa: '2', dwie: '2', trzy: '3',
+  cztery: '4', piec: '5', szesc: '6', siedem: '7', osiem: '8', dziewiec: '9',
+  dziesiec: '10', jedenascie: '11', dwanascie: '12',
+}));
+
+function fuzzyNumericValue(token) {
+  const value = String(token || '');
+  if (/^\d+(?:[.,]\d+)?$/.test(value)) return value.replace(',', '.');
+  return FUZZY_NUMBER_WORDS.get(value) || null;
+}
+
+function fuzzyTokensMatch(a, b) {
+  if (a === b) return true;
+  // Number words and digits denote the same value ("three" ↔ "3"); the
+  // numeric hard gates still compare values, never spellings.
+  const numA = fuzzyNumericValue(a);
+  const numB = fuzzyNumericValue(b);
+  if (numA !== null || numB !== null) return numA !== null && numA === numB;
+  const stemA = fuzzyTokenStem(a);
+  const stemB = fuzzyTokenStem(b);
+  if (stemA.length >= 4 && stemA === stemB) return true;
+  // A single typo is allowed only for longer tokens differing by one edit.
+  if (Math.min(a.length, b.length) < 6 || Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { i++; j++; continue; }
+    if (++edits > 1) return false;
+    if (a.length > b.length) i++;
+    else if (b.length > a.length) j++;
+    else { i++; j++; }
+  }
+  if (i < a.length || j < b.length) edits++;
+  return edits === 1;
+}
+
+function fuzzyLongestCommonSubsequence(quoteTokens, windowTokens) {
+  // Bounded LCS anchor: a paraphrase may reorder a clause boundary, but at
+  // least half of its tokens must still appear in source order, so a quote
+  // cannot be assembled from scattered words of a long window.
+  let previous = new Array(windowTokens.length + 1).fill(0);
+  for (const token of quoteTokens) {
+    const current = new Array(windowTokens.length + 1).fill(0);
+    for (let j = 1; j <= windowTokens.length; j++) {
+      current[j] = fuzzyTokensMatch(token, windowTokens[j - 1])
+        ? previous[j - 1] + 1
+        : Math.max(previous[j], current[j - 1]);
+    }
+    previous = current;
+  }
+  return previous[windowTokens.length];
+}
+
+function findFuzzyQuoteMatch(sourceContent, quote) {
+  const rawQuote = String(quote || '');
+  // Ellipsis-stitched quotes stay forbidden: they can hide omitted negations.
+  if (/\[\s*(?:\.{3}|…)\s*\]|\.\.\.|…/u.test(rawQuote)) return null;
+  const quoteTokens = normalizeQuoteVerificationText(rawQuote).split(' ').filter(Boolean);
+  if (quoteTokens.length < FUZZY_QUOTE_MIN_TOKENS) return null;
+  const sentences = splitEvidenceSentences(sourceContent);
+  if (!sentences.length) return null;
+  const sentenceTokens = sentences.map(sentence => normalizeQuoteVerificationText(sentence).split(' ').filter(Boolean));
+
+  let best = null;
+  for (let start = 0; start < sentences.length; start++) {
+    for (let width = 1; width <= FUZZY_QUOTE_MAX_WINDOW_SENTENCES && start + width <= sentences.length; width++) {
+      const windowTokens = sentenceTokens.slice(start, start + width).flat();
+      if (windowTokens.length > quoteTokens.length * FUZZY_QUOTE_MAX_WINDOW_RATIO + FUZZY_QUOTE_MAX_WINDOW_SLACK) continue;
+      // Multiset containment: every quote token must be explainable by a
+      // distinct window token (exact, inflection, typo, or number word).
+      const used = new Array(windowTokens.length).fill(false);
+      const unmatched = [];
+      for (const token of quoteTokens) {
+        let foundAt = -1;
+        for (let i = 0; i < windowTokens.length; i++) {
+          if (!used[i] && fuzzyTokensMatch(token, windowTokens[i])) { foundAt = i; break; }
+        }
+        if (foundAt >= 0) used[foundAt] = true;
+        else unmatched.push(token);
+      }
+      const matched = quoteTokens.length - unmatched.length;
+      const coverage = matched / quoteTokens.length;
+      if (coverage < FUZZY_QUOTE_MIN_COVERAGE) continue;
+      // Unmatched quote tokens may only be short function words; an unmatched
+      // content word or number means the model invented or substituted
+      // substance, which bounded fuzzy matching must never bless.
+      if (unmatched.some(token => token.length > 3 && !FUZZY_FUNCTION_WORDS.has(token))) continue;
+      if (unmatched.some(token => fuzzyNumericValue(token) !== null)) continue;
+      const anchor = fuzzyLongestCommonSubsequence(quoteTokens, windowTokens);
+      if (anchor < Math.ceil(quoteTokens.length * 0.5)) continue;
+      if (!best || coverage > best.coverage) {
+        best = {
+          quote: sentences.slice(start, start + width).join(' '),
+          coverage,
+          matchedTokens: matched,
+          quoteTokens: quoteTokens.length,
+        };
+      }
+    }
+  }
+  return best;
+}
+
 function splitEvidenceSentences(text) {
   const raw = String(text || '')
     .replace(/\r\n?/g, '\n')
@@ -552,4 +707,4 @@ function buildQuestionEvidenceContext(question, blocks, allowedSourceIds = null,
   }).join('\n\n');
 }
 
-module.exports = { escapeUntrustedEvidenceContent, normalizeEvidenceText, normalizeQuoteVerificationText, findQuotePrefix, findQuoteSentencePrefix, parseEvidenceBlocks, quoteExists, splitEvidenceSentences, classifyClaimType, evidenceRelationSignals, rankEvidenceForClaim, ensureEvidenceSourceId, buildEvidenceCandidatesFromSources, buildEvidenceRepairContext, buildQuestionEvidenceContext, removeLeadingImageFilenameNoise, removeLeadingSourceMetadataNoise };
+module.exports = { escapeUntrustedEvidenceContent, normalizeEvidenceText, normalizeQuoteVerificationText, findQuotePrefix, findQuoteSentencePrefix, parseEvidenceBlocks, quoteExists, findFuzzyQuoteMatch, splitEvidenceSentences, classifyClaimType, evidenceRelationSignals, rankEvidenceForClaim, ensureEvidenceSourceId, buildEvidenceCandidatesFromSources, buildEvidenceRepairContext, buildQuestionEvidenceContext, removeLeadingImageFilenameNoise, removeLeadingSourceMetadataNoise };

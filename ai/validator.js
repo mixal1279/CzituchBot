@@ -4,8 +4,8 @@
 const { assessEvidence, classifyAuthority } = require('./core');
 
 const { sprawdzTwardeFaktyOdpowiedzi } = require('./response');
-const { czyDowodSemantyczniePokrywaClaim, czyRelacjaPrzyczynowaPokrywaClaim, zgodnoscStrukturalna, sprawdzTwardeKonflikty, sprawdzSprzecznosciSemantyczne, sprawdzPokrycieClaimamiOdpowiedzi, spojnoscTlumaczeniaClaimu, zbudujWyroczniaNazw, wyodrebnijNazwyWlasne, czyNazwaWlasnaWystepuje, wyglądaNaAngielski, normalizujClaim, CAUSAL_RE, CAUSAL_EVIDENCE_RE, czyOgraniczenieDowodowe, czyCzesciowaOdpowiedzMaKotwiceEncji } = require('./claimValidation');
-const { parseEvidenceBlocks, quoteExists, rankEvidenceForClaim, buildEvidenceRepairContext } = require('./evidence');
+const { czyDowodSemantyczniePokrywaClaim, czyRelacjaPrzyczynowaPokrywaClaim, zgodnoscStrukturalna, sprawdzTwardeKonflikty, sprawdzSprzecznosciSemantyczne, sprawdzPokrycieClaimamiOdpowiedzi, spojnoscTlumaczeniaClaimu, zbudujWyroczniaNazw, wyodrebnijNazwyWlasne, czyNazwaWlasnaWystepuje, wyglądaNaAngielski, normalizujClaim, CAUSAL_RE, CAUSAL_EVIDENCE_RE, czyOgraniczenieDowodowe, czyCzesciowaOdpowiedzMaKotwiceEncji, pojeciaCrossLanguage, wyodrebnijLiczbyIDaty } = require('./claimValidation');
+const { parseEvidenceBlocks, quoteExists, findFuzzyQuoteMatch, rankEvidenceForClaim, buildEvidenceRepairContext } = require('./evidence');
 const { naprawKsztaltWynikuWalidatora } = require('./validator-shape');
 const { buildClaimSupportAudit, HARD_OVERCLAIM_TYPES } = require('./claim-support');
 
@@ -145,35 +145,144 @@ function zbudujFeedbackTlumaczeniaClaimow(records, limit = 4) {
   ].join('\n');
 }
 
-function czyWartoDrugaOpinieWalidatora(result) {
-  if (result?.status !== 'rejected') return false;
-  const reasons = [
-    result.reason,
-    ...(result.diagnostics?.localRejectReasons || []),
-    ...(result.diagnostics?.unsupportedEvidenceClaims || []).flatMap(item => item.reasons || []),
-  ].filter(Boolean).join(' ').toLocaleLowerCase('pl-PL');
-
-  // Deterministic contradictions must go straight to repair. Asking more
-  // providers to re-judge the same negation, numeric, temporal, or causal
-  // conflict cannot make the cited evidence support the claim and consumes
-  // the deadline needed to repair and re-validate the answer.
-  const hardEvidenceConflict =
-    /claim i dow[oó]d maj[aą] inn[aą] negacj[eę]/i.test(reasons)
+// Deterministyczne konflikty claim↔dowód wykrywane porównaniem tekstu:
+// negacja, liczby/daty/jednostki, sygnał czasowy, relacja przyczynowa,
+// zabójstwo/schwytanie/sprzeczne działanie. Drugi model dostaje tę samą
+// odpowiedź i te same dowody, więc nie zmieni wyniku tych porównań —
+// właściwą ścieżką jest generacja naprawcza, nie kolejna opinia.
+function wykryjTwardyKonfliktDowodu(reasonsText) {
+  const reasons = String(reasonsText || '');
+  return /claim i dow[oó]d maj[aą] inn[aą] negacj[eę]/i.test(reasons)
     || /claim zawiera (?:liczb[eę]\/dat[eę] nieobecn[aą] w dowodzie|warto[sś][cć] liczbow[aą].*niepotwierdzon[aą] jednostk|sygna[lł] czasowy nieobecny w dowodzie)/i.test(reasons)
     || /claim (?:dodaje relacj[eę] przyczynow[aą] nieobecn[aą]|zawiera zab[oó]jstwo|zawiera schwytanie\/porwanie|zawiera sprzeczne dzia[lł]anie)/i.test(reasons);
-  if (hardEvidenceConflict) return false;
+}
 
-  // These failures are already decided by deterministic local checks: the quote
-  // is not verbatim, a source ID is unknown, the claim payload is malformed, or
-  // the answer contains sentences that its own claims do not cover. A second
-  // model cannot change those facts because it receives the same answer and
-  // evidence. Return to repair immediately and preserve the request deadline.
-  const localRepairRequired = (result.diagnostics?.localRejectReasons || []).some(reason =>
-    ['answer_not_covered_by_claims', 'claims_too_coarse_for_answer', 'evidence_quote_not_exact', 'unknown_source_id', 'malformed_claims', 'claims_language_mismatch'].includes(reason)
-  );
-  if (localRepairRequired) return false;
+function tekstPowodowOdrzucenia(result) {
+  return [
+    result?.reason,
+    ...(result?.diagnostics?.localRejectReasons || []),
+    ...(result?.diagnostics?.unsupportedEvidenceClaims || []).flatMap(item => item.reasons || []),
+  ].filter(Boolean).join(' ').toLocaleLowerCase('pl-PL');
+}
+
+// Użyteczne wsparcie claimów: co najmniej jeden claim faktycznie wsparty
+// cytatem i większość claimów wsparta lub częściowo wsparta, bez claimów
+// sprzecznych z dowodem. To sygnał, że odpowiedź ma realne ugruntowanie,
+// a odrzucenie może wynikać z segmentacji/oceny konkretnego walidatora.
+function ocenWsparcieClaimow(result) {
+  const claimSupport = result?.diagnostics?.claimSupport;
+  const totalClaims = Number(claimSupport?.totalClaims) || 0;
+  const usableRate = Number.isFinite(claimSupport?.claimSupportUsableRate)
+    ? claimSupport.claimSupportUsableRate
+    : null;
+  const contradicted = (Number(claimSupport?.verdictCounts?.contradicted) || 0)
+    + (Number(claimSupport?.claimSourceVerdictCounts?.contradicted) || 0);
+  const supported = (Number(claimSupport?.verdictCounts?.entailed) || 0)
+    + (Number(claimSupport?.claimSourceVerdictCounts?.supported) || 0);
+  return {
+    totalClaims,
+    usableRate,
+    contradicted,
+    supported,
+    usable: totalClaims > 0 && usableRate !== null && usableRate >= 0.5 && supported > 0 && contradicted === 0,
+  };
+}
+
+// Bramki deterministyczne kontraktu walidatora: cytaty dosłowne, znane
+// source_id, poprawny payload claimów, język claimów oraz pokrycie
+// odpowiedzi claimami. Brak tych powodów odrzucenia = bramki zaliczone,
+// a odrzucenie jest decyzją semantyczną modelu.
+const BRAMKI_DETERMINISTYCZNE = [
+  'evidence_quote_not_exact',
+  'unknown_source_id',
+  'malformed_claims',
+  'claims_missing',
+  'claims_over_limit',
+  'claims_language_mismatch',
+  'claim_translation_missing',
+  'answer_not_covered_by_claims',
+  'claims_too_coarse_for_answer',
+];
+
+function czyWartoDrugaOpinieWalidatora(result) {
+  if (result?.status !== 'rejected') return false;
+  const reasons = tekstPowodowOdrzucenia(result);
+  const localRejectReasons = result.diagnostics?.localRejectReasons || [];
+  const wsparcie = ocenWsparcieClaimow(result);
+
+  // Twarde konflikty dowodowe i claimy sprzeczne z cytatem idą prosto do
+  // generacji naprawczej: kolejna opinia nie sprawi, że dowód zacznie
+  // wspierać claim, a zużyje budżet potrzebny na naprawę i rewalidację.
+  if (wykryjTwardyKonfliktDowodu(reasons)) return false;
+  if (wsparcie.contradicted > 0) return false;
+
+  // Bramki deterministyczne zaliczone, a model i tak odrzucił: to decyzja
+  // semantyczna jednego walidatora. Niezależna druga opinia innego
+  // providera jest właściwym rozstrzygnięciem (live benchmark 2026-12-21:
+  // 3 odpowiedzi odrzucone przez walidator zaakceptował sędzia).
+  const bramkiZaliczone = !localRejectReasons.some(reason => BRAMKI_DETERMINISTYCZNE.includes(reason));
+  if (bramkiZaliczone) return true;
+
+  // Bramki formalnie niezaliczone, ale wsparcie claimów jest użyteczne.
+  // Pokrycie odpowiedzi i ziarnistość claimów są funkcją segmentacji
+  // pierwszego walidatora — drugi walidator segmentuje odpowiedź od nowa
+  // i przechodzi ten sam lokalny kontrakt, więc opinia może legalnie
+  // zmienić wynik bez osłabiania bramek.
+  if (wsparcie.usable) return true;
+
+  // Bez użytecznego wsparcia porażki pokrycia i payloadu claimów są
+  // rozstrzygnięte lokalnie: drugi model dostałby tę samą odpowiedź bez
+  // ugruntowania, które mógłby potwierdzić. Idziemy do naprawy.
+  if (localRejectReasons.some(reason => BRAMKI_DETERMINISTYCZNE.includes(reason))) return false;
 
   return /evidence_quote|evidence not verified|evidence_not_verified|cytat|source.?id|claims_missing|malformed_claims|answer_not_covered_by_claims|claim_en|nazw własnych|nazw wlasnych|claimy nie pokrywają|claimy nie pokrywaja|not fully supported|not sufficiently supported|insufficient evidence|lack of evidence|nie jest w pełni poparte|nie ma wystarczających dowodów|brak wystarczających dowodów|zbyt szerokie uogólnienie/i.test(reasons);
+}
+
+// Publikacja UNVERIFIED po ostatecznym odrzuceniu: odpowiedź, której
+// walidator semantyczny nie zaakceptował, ale wszystkie bramki
+// deterministyczne przeszły (twarde fakty, format, kompletność względem
+// pytania, dosłowne cytaty każdego claimu, brak sprzeczności i twardych
+// nadmiernych wnioskowań), publikuje się z ostrzeżeniem zamiast odmowy.
+// Bramki cytatów nie są tu osłabiane: każdy claim musi mieć zweryfikowany
+// cytat, a wsparcie claimów musi być wysokie (>= 0.75 użytecznych).
+function czyMoznaPublikowacUnverifiedPoOdrzuceniu(walidacja, bramki = {}) {
+  const odrzuc = (reason) => ({ ok: false, reason });
+  if (walidacja?.status !== 'rejected') return odrzuc('status nie jest rejected');
+  if (!bramki.hasEvidence) return odrzuc('brak danych referencyjnych');
+  if (bramki.isRefusal) return odrzuc('odpowiedź jest odmową, nie treścią do publikacji');
+  if (!bramki.localFactsOk) return odrzuc('lokalna bramka twardych faktów niezaliczona');
+  if (!bramki.localFormatOk) return odrzuc('lokalna bramka formatu niezaliczona');
+  if (!bramki.completenessAccepted) return odrzuc('odpowiedź nie odpowiada na kształt pytania');
+
+  const diagnostics = walidacja.diagnostics || {};
+  const localRejectReasons = diagnostics.localRejectReasons || [];
+  if (localRejectReasons.includes('answer_is_limitation_only')) {
+    return odrzuc('odpowiedź składa się wyłącznie z zastrzeżenia o braku danych');
+  }
+  if (wykryjTwardyKonfliktDowodu(tekstPowodowOdrzucenia(walidacja))) {
+    return odrzuc('twardy konflikt claimu z dowodem');
+  }
+  if ((diagnostics.hardOverclaimClaimIndexes || []).length) {
+    return odrzuc('claim zawiera twarde nadmierne wnioskowanie');
+  }
+  if (diagnostics.questionCoverage && diagnostics.questionCoverage.ok === false) {
+    return odrzuc('odpowiedź nie pokrywa wszystkich części pytania');
+  }
+
+  const wsparcie = ocenWsparcieClaimow(walidacja);
+  if (wsparcie.totalClaims === 0) return odrzuc('brak claimów do zweryfikowania');
+  if (wsparcie.contradicted > 0) return odrzuc('claim sprzeczny z dowodem');
+  if (wsparcie.usableRate === null || wsparcie.usableRate < 0.75) {
+    return odrzuc('wsparcie claimów poniżej progu publikacji unverified');
+  }
+  if (wsparcie.supported === 0) return odrzuc('żaden claim nie jest wsparty cytatem');
+
+  const records = diagnostics.claimSupport?.records || [];
+  if (!records.length || !records.every(record => record?.quoteVerified === true)) {
+    return odrzuc('nie każdy claim ma zweryfikowany dosłowny cytat');
+  }
+
+  return { ok: true, reason: 'validator rejected but deterministic gates and claim support passed' };
 }
 
 function sprawdzKompletnoscOdpowiedzi(odpowiedz) {
@@ -190,6 +299,171 @@ function sprawdzKompletnoscOdpowiedzi(odpowiedz) {
   if (doubleQuotes % 2 !== 0) return { ok: false, reason: 'odpowiedź ma niedomknięty cudzysłów' };
   return { ok: true, reason: 'odpowiedź wygląda na kompletną' };
 }
+// --- Naprawa JSON walidatora (etap 1 planu naprawy AI) ---
+// Providerzy bez strict json_schema (xKiro: json_object, OpenRouter, Gemini)
+// zwracają czasem JSON semantycznie kompletny, ale nieparsowalny dosłownie:
+// przecinki na końcu list/obiektów, surowe znaki nowej linii w stringach,
+// pojedyncze cudzysłowy, klucze bez cudzysłowów, literały True/False/None,
+// komentarze albo ucięcie na limicie tokenów (finish_reason=length).
+// Naprawa jest wyłącznie składniowa: uratowany obiekt nadal przechodzi pełny
+// lokalny kontrakt normalizujWynikWalidatora (źródła, cytaty, pokrycie
+// odpowiedzi), więc sam z siebie nie może zaakceptować odpowiedzi.
+// Niedomknięte nawiasy domykamy (ucięcie), niedopasowane odrzucamy (garbage).
+
+function pozycjeStrukturalneJson(s) {
+  const stack = [];
+  let inString = false;
+  let escaped = false;
+  let mismatch = false;
+  let endIndex = null;
+  let lastComma = -1;
+  let lastColon = -1;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') { inString = true; continue; }
+    if (ch === '{' || ch === '[') { stack.push(ch); continue; }
+    if (ch === '}' || ch === ']') {
+      const expected = ch === '}' ? '{' : '[';
+      if (stack.pop() !== expected) { mismatch = true; break; }
+      if (stack.length === 0) { endIndex = i; break; }
+      continue;
+    }
+    if (ch === ',') lastComma = i;
+    else if (ch === ':') lastColon = i;
+  }
+  return { stack, inString, escapedPending: inString && escaped, mismatch, endIndex, lastComma, lastColon };
+}
+
+function domknijJson(s) {
+  const pos = pozycjeStrukturalneJson(s);
+  if (pos.mismatch) return null;
+  let out = s;
+  if (pos.inString) out += pos.escapedPending ? '\\\\"' : '"';
+  for (let i = pos.stack.length - 1; i >= 0; i--) out += pos.stack[i] === '{' ? '}' : ']';
+  return out;
+}
+
+const LITERALY_DO_NAPRAWY = { True: 'true', False: 'false', None: 'null', NaN: 'null', Infinity: 'null' };
+
+function naprawSkladnieJson(s) {
+  let out = '';
+  let inString = false;
+  let ostatniZnak = '';
+  const emit = (text) => {
+    out += text;
+    const trimmed = text.replace(/\s+$/, '');
+    if (trimmed) ostatniZnak = trimmed[trimmed.length - 1];
+  };
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inString) {
+      if (ch === '\\') {
+        emit(ch);
+        if (i + 1 < s.length) { emit(s[i + 1]); i++; }
+        continue;
+      }
+      if (ch === '"') { inString = false; emit(ch); continue; }
+      const code = ch.charCodeAt(0);
+      if (code < 0x20) {
+        emit(ch === '\n' ? '\\n' : ch === '\r' ? '\\r' : ch === '\t' ? '\\t' : '\\u' + code.toString(16).padStart(4, '0'));
+        continue;
+      }
+      emit(ch);
+      continue;
+    }
+    if (ch === '"') { inString = true; emit(ch); continue; }
+    if (ch === "'") {
+      // String w pojedynczych cudzysłowach -> JSON string. Brak domknięcia
+      // traktujemy jak ucięcie: treść do końca staje się stringiem.
+      let content = '';
+      let closed = false;
+      for (i++; i < s.length; i++) {
+        const c = s[i];
+        if (c === '\\' && i + 1 < s.length) {
+          const next = s[i + 1];
+          content += next === 'n' ? '\n' : next === 't' ? '\t' : next === 'r' ? '\r' : next;
+          i++;
+          continue;
+        }
+        if (c === "'") { closed = true; break; }
+        content += c;
+      }
+      emit(JSON.stringify(content));
+      if (!closed) break;
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '/') {
+      while (i < s.length && s[i] !== '\n') i++;
+      if (i < s.length) emit('\n');
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      i = end < 0 ? s.length : end + 1;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < s.length && /\s/.test(s[j])) j++;
+      if (s[j] === '}' || s[j] === ']') continue; // przecinek na końcu
+      emit(ch);
+      continue;
+    }
+    if (/[\p{L}_$]/u.test(ch)) {
+      let j = i;
+      while (j < s.length && /[\p{L}\p{N}_$]/u.test(s[j])) j++;
+      const word = s.slice(i, j);
+      let k = j;
+      while (k < s.length && /\s/.test(s[k])) k++;
+      if (s[k] === ':' && (ostatniZnak === '{' || ostatniZnak === ',')) emit(JSON.stringify(word));
+      else if (Object.hasOwn(LITERALY_DO_NAPRAWY, word)) emit(LITERALY_DO_NAPRAWY[word]);
+      else emit(word);
+      i = j - 1;
+      continue;
+    }
+    emit(ch);
+  }
+  return out;
+}
+
+/**
+ * Próbuje uratować werdykt walidatora z JSON-a, który nie parsuje się
+ * dosłownie. Zwraca obiekt albo null. Nigdy nie wymyśla wartości pól:
+ * przy ucięciu zachowuje kompletne pola początkowe i ucina niekompletny
+ * ogon (ostatni element/member), a o akceptacji decyduje lokalny kontrakt.
+ */
+function naprawJsonWalidatora(text) {
+  const t = String(text || '');
+  const start = t.indexOf('{');
+  if (start < 0) return null;
+  let candidate = t.slice(start);
+  const pos = pozycjeStrukturalneJson(candidate);
+  if (pos.mismatch) return null;
+  if (pos.endIndex != null) candidate = candidate.slice(0, pos.endIndex + 1);
+  let repaired = naprawSkladnieJson(candidate);
+  for (let iter = 0; iter < 100; iter++) {
+    const closed = domknijJson(repaired);
+    if (closed == null) return null;
+    try {
+      const parsed = JSON.parse(closed);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch (_) { /* ucinamy niekompletny ogon i próbujemy ponownie */ }
+    const p = pozycjeStrukturalneJson(repaired);
+    if (p.mismatch) return null;
+    // Ucinamy ostatni (niekompletny) element/member. Nigdy nie dopisujemy
+    // wartości pól: '{"valid":' ma zostać unavailable, nie {valid:null}.
+    if (p.lastComma >= 0) { repaired = repaired.slice(0, p.lastComma); continue; }
+    return null;
+  }
+  return null;
+}
+
 function wytnijJsonWalidatora(text) {
   let t = String(text || '').trim();
   t = t.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
@@ -197,6 +471,25 @@ function wytnijJsonWalidatora(text) {
 
   // Najpierw próbujemy cały tekst, potem pierwszy poprawny obiekt JSON.
   try { return JSON.parse(t); } catch (_) {}
+
+  // Obiekt od pierwszego '{' ma pierwszeństwo przed obiektami zagnieżdżonymi:
+  // przy uciętym werdykcie (finish_reason=length) stary skan zwracał pierwszy
+  // kompletny claim jako rzekomy werdykt, zamiast naprawić całość.
+  const firstBrace = t.indexOf('{');
+  if (firstBrace >= 0) {
+    const pos = pozycjeStrukturalneJson(t.slice(firstBrace));
+    if (!pos.mismatch) {
+      if (pos.endIndex != null) {
+        const slice = t.slice(firstBrace, firstBrace + pos.endIndex + 1);
+        try { return JSON.parse(slice); } catch (_) {}
+        const repaired = naprawJsonWalidatora(slice);
+        if (repaired) return repaired;
+      } else {
+        const repaired = naprawJsonWalidatora(t.slice(firstBrace));
+        if (repaired) return repaired;
+      }
+    }
+  }
 
   for (let i = 0; i < t.length; i++) {
     if (t[i] !== '{') continue;
@@ -221,7 +514,9 @@ function wytnijJsonWalidatora(text) {
       }
     }
   }
-  return null;
+  // Dosłowne parsowanie się nie udało: spróbuj składniowej naprawy
+  // (przecinki na końcu, surowe znaki sterujące, ucięcie itd.).
+  return naprawJsonWalidatora(t);
 }
 
 function wyodrebnijIdentyfikatoryZrodel(dane) {
@@ -302,7 +597,11 @@ function resolveClaimSourceIds(blocks, sourceIds, quote) {
   if (hasQuotedSource) return ids;
   if (/(?:\[\s*(?:…|\.\.\.)\s*\]|…|\.\.\.)/u.test(String(quote || ''))) return ids;
   const matches = blocks.filter(block => quoteExists(block.content, quote));
-  return matches.length === 1 ? [matches[0].sourceId] : ids;
+  if (matches.length === 1) return [matches[0].sourceId];
+  // Etap 2: bounded fuzzy binding may resolve the source when exactly one
+  // block matches; ambiguous fuzzy matches never rebind a citation.
+  const fuzzyMatches = blocks.filter(block => findFuzzyQuoteMatch(block.content, quote));
+  return fuzzyMatches.length === 1 ? [fuzzyMatches[0].sourceId] : ids;
 }
 
 function czyDowodPotwierdzaClaim(dane, sourceIds, evidenceQuote, claim = '', options = {}) {
@@ -407,137 +706,184 @@ function czyDowodPotwierdzaClaim(dane, sourceIds, evidenceQuote, claim = '', opt
       // citations included "[...]" to join non-adjacent fragments. These are
       // not verbatim evidence and must never be relaxed into fuzzy matching.
       const usesSyntheticEllipsis = /(?:\[\s*(?:…|\.\.\.)\s*\]|…|\.\.\.)/u.test(quote);
-      reasons.push(usesSyntheticEllipsis
-        ? 'evidence_quote zawiera wielokropek lub sklejone fragmenty; wymagany jest dosłowny, ciągły cytat: ' + id
-        : 'evidence_quote nie występuje w wskazanym źródle: ' + id);
-      continue;
-    }
-
-    const quoteSentenceContext = buildBoundedSourceContext(block.content, quote, 0) || quote;
-    const sourceContext = buildBoundedSourceContext(block.content, quote, 1);
-    const verificationContext = sourceContext || quote;
-
-    // Very short infobox fields such as "Class Rogue" are meaningful only
-    // when the nearby source context binds that field to the claimed subject.
-    // A matching field value from another character/page section is not enough.
-    if (quote.length < 12) {
-      const explicitSubject = String(claim || '').match(/^\s*([\p{Lu}][\p{L}\p{N}'’.-]*(?:\s+[\p{Lu}][\p{L}\p{N}'’.-]*){0,2})\s+(?:is|was|are|were|jest|był|była|są|należy|belongs)\b/iu)?.[1];
-      const inheritedSubject = !explicitSubject ? String(options.defaultSubject || '').trim() : '';
-      const subject = explicitSubject || (inheritedSubject && !normalizujClaim(quote).includes(normalizujClaim(inheritedSubject)) ? inheritedSubject : '');
-      if (!subject || !normalizujClaim(verificationContext).includes(normalizujClaim(subject))) {
-        reasons.push('krótki cytat z infoboksu nie wiąże pola z encją claimu: ' + id);
+      // Etap 2: bounded fuzzy binding for inflection/punctuation paraphrases
+      // (comparison-337). The matched verbatim source window replaces the
+      // model quote for every downstream gate, so negation, numbers and
+      // entities are always checked against real source text. Ellipsis
+      // quotes and fabricated content words still fail here.
+      const fuzzy = usesSyntheticEllipsis ? null : findFuzzyQuoteMatch(block.content, quote);
+      if (!fuzzy) {
+        reasons.push(usesSyntheticEllipsis
+          ? 'evidence_quote zawiera wielokropek lub sklejone fragmenty; wymagany jest dosłowny, ciągły cytat: ' + id
+          : 'evidence_quote nie występuje w wskazanym źródle: ' + id);
         continue;
       }
-    }
-
-    // Negation must be checked against the sentence containing the exact quote.
-    // A neighbouring sentence may discuss an unrelated negative fact; using it
-    // for the polarity check caused valid positive claims to be rejected.
-    const quoteNegation = sprawdzTwardeKonflikty(quoteSentenceContext, claim, { checkNegationOnly: true, evidenceQuote: quote });
-    if (!quoteNegation.ok) {
-      reasons.push(quoteNegation.reason || 'claim i dowód mają inną negację');
+      const boundFuzzy = verifyBoundQuote(block, id, fuzzy.quote, claim, {
+        quoteCausal, claimCausal, claimNorm, quoteNorm, nameOracle, options, collectIgnoredNames,
+        ignoredSentenceInitialNames, fuzzyCoverage: fuzzy.coverage,
+      });
+      if (boundFuzzy.ok) return boundFuzzy;
+      reasons.push(...boundFuzzy.reasons);
       continue;
     }
-
-    // Adjacent context remains available for dates, quantities and local
-    // anaphora, but it cannot override the quote sentence's polarity.
-    const contextHard = sprawdzTwardeKonflikty(verificationContext, claim, {
-      ignoreNegation: true,
-      fullEvidenceText: block.content,
-      causalQuestion: options.causalQuestion === true,
-      diagnostics: options.diagnostics,
+    const boundExact = verifyBoundQuote(block, id, quote, claim, {
+      quoteCausal, claimCausal, claimNorm, quoteNorm, nameOracle, options, collectIgnoredNames,
+      ignoredSentenceInitialNames, fuzzyCoverage: null,
     });
-    if (!contextHard.ok) {
-      reasons.push(contextHard.reason || 'kontekst cytatu zawiera konflikt liczbowy, czasowy lub negację');
-      continue;
-    }
-    const contextConflict = sprawdzSprzecznosciSemantyczne(verificationContext, claim);
-    if (!contextConflict.ok) {
-      reasons.push(contextConflict.reason || 'kontekst cytatu przeczy claimowi');
-      continue;
-    }
+    if (boundExact.ok) return boundExact;
+    reasons.push(...boundExact.reasons);
+  }
 
-    const fullSourceCausalLinked = claimCausal
-      && CAUSAL_EVIDENCE_RE.test(block.content)
-      && czyRelacjaPrzyczynowaPokrywaClaim(block.content, claim, { nameOracle });
-    const causalEvidenceContext = fullSourceCausalLinked ? block.content : verificationContext;
-    if (claimCausal && !quoteCausal && !CAUSAL_EVIDENCE_RE.test(causalEvidenceContext)) {
-      reasons.push('claim dodaje relację przyczynową nieobecną w kontekście cytatu: ' + id);
-      continue;
-    }
-    if (claimCausal && !quoteCausal && !czyRelacjaPrzyczynowaPokrywaClaim(causalEvidenceContext, claim, { nameOracle })) {
-      reasons.push('kontekst zawiera sygnał przyczynowy, ale nie wiąże go bezpośrednio z claimem: ' + id);
-      continue;
-    }
+  return { ok: false, reason: reasons[0] || 'brak zweryfikowanego evidence', ignoredSentenceInitialNames: [...ignoredSentenceInitialNames] };
+}
 
-    const quoteStructural = zgodnoscStrukturalna(quote, claim, {
+function verifyBoundQuote(block, id, quote, claim, ctx) {
+  const { quoteCausal, claimCausal, claimNorm, quoteNorm, nameOracle, options, collectIgnoredNames, ignoredSentenceInitialNames, fuzzyCoverage } = ctx;
+  const reasons = [];
+  const fail = () => ({ ok: false, reasons });
+  const quoteSentenceContext = buildBoundedSourceContext(block.content, quote, 0) || quote;
+  const sourceContext = buildBoundedSourceContext(block.content, quote, 1);
+  const verificationContext = sourceContext || quote;
+
+  // Very short infobox fields such as "Class Rogue" are meaningful only
+  // when the nearby source context binds that field to the claimed subject.
+  // A matching field value from another character/page section is not enough.
+  if (quote.length < 12) {
+    const explicitSubject = String(claim || '').match(/^\s*([\p{Lu}][\p{L}\p{N}'’.-]*(?:\s+[\p{Lu}][\p{L}\p{N}'’.-]*){0,2})\s+(?:is|was|are|were|jest|był|była|są|należy|belongs)\b/iu)?.[1];
+    const inheritedSubject = !explicitSubject ? String(options.defaultSubject || '').trim() : '';
+    const subject = explicitSubject || (inheritedSubject && !normalizujClaim(quote).includes(normalizujClaim(inheritedSubject)) ? inheritedSubject : '');
+    if (!subject || !normalizujClaim(verificationContext).includes(normalizujClaim(subject))) {
+      reasons.push('krótki cytat z infoboksu nie wiąże pola z encją claimu: ' + id);
+      return fail();
+    }
+  }
+
+  // Negation must be checked against the sentence containing the exact quote.
+  // A neighbouring sentence may discuss an unrelated negative fact; using it
+  // for the polarity check caused valid positive claims to be rejected.
+  const quoteNegation = sprawdzTwardeKonflikty(quoteSentenceContext, claim, { checkNegationOnly: true, evidenceQuote: quote });
+  if (!quoteNegation.ok) {
+    reasons.push(quoteNegation.reason || 'claim i dowód mają inną negację');
+    return fail();
+  }
+
+  // Adjacent context remains available for dates, quantities and local
+  // anaphora, but it cannot override the quote sentence's polarity.
+  const contextHard = sprawdzTwardeKonflikty(verificationContext, claim, {
+    ignoreNegation: true,
+    fullEvidenceText: block.content,
+    causalQuestion: options.causalQuestion === true,
+    diagnostics: options.diagnostics,
+  });
+  if (!contextHard.ok) {
+    reasons.push(contextHard.reason || 'kontekst cytatu zawiera konflikt liczbowy, czasowy lub negację');
+    return fail();
+  }
+  const contextConflict = sprawdzSprzecznosciSemantyczne(verificationContext, claim);
+  if (!contextConflict.ok) {
+    reasons.push(contextConflict.reason || 'kontekst cytatu przeczy claimowi');
+    return fail();
+  }
+
+  const fullSourceCausalLinked = claimCausal
+    && CAUSAL_EVIDENCE_RE.test(block.content)
+    && czyRelacjaPrzyczynowaPokrywaClaim(block.content, claim, { nameOracle });
+  const causalEvidenceContext = fullSourceCausalLinked ? block.content : verificationContext;
+  if (claimCausal && !quoteCausal && !CAUSAL_EVIDENCE_RE.test(causalEvidenceContext)) {
+    reasons.push('claim dodaje relację przyczynową nieobecną w kontekście cytatu: ' + id);
+    return fail();
+  }
+  if (claimCausal && !quoteCausal && !czyRelacjaPrzyczynowaPokrywaClaim(causalEvidenceContext, claim, { nameOracle })) {
+    reasons.push('kontekst zawiera sygnał przyczynowy, ale nie wiąże go bezpośrednio z claimem: ' + id);
+    return fail();
+  }
+
+  const quoteStructural = zgodnoscStrukturalna(quote, claim, {
+    allowCrossLanguageExactEvidence: true,
+    allowDistributedEvidence: false,
+    nameOracle,
+    fullEvidenceText: block.content,
+    causalQuestion: options.causalQuestion === true,
+    diagnostics: options.diagnostics,
+  });
+  collectIgnoredNames(quoteStructural);
+  // A direct quote may be accepted only when it contains the claim's named
+  // entities and its stated relation. A verified quote plus nearby context is
+  // a different support mode: do not label it exact merely because a loose
+  // semantic overlap passes the structural matcher.
+  // Etap 2: nazwy własne sprawdzamy z wariantami odmiany (czyNazwaWlasnaWystepuje),
+  // nie gołym substringiem — „ruiny Caelem” vs „Caelem Ruins” nie może padać
+  // na formie gramatycznej, gdy nazwa faktycznie występuje w cytacie.
+  const quoteNormalizedForEntities = normalizujClaim(quote);
+  const claimEntitiesForExactQuote = [...new Set(wyodrebnijNazwyWlasne(claim, { nameOracle }))];
+  const missingEntitiesFromExactQuote = claimEntitiesForExactQuote
+    .filter(entity => !czyNazwaWlasnaWystepuje(entity, quoteNormalizedForEntities));
+  // The first named subject is especially important for anaphoric quotes
+  // ("He is a High Elf"): do not let the name oracle turn that pronoun-only
+  // span into a direct quote for "Astarion is a High Elf".
+  const sentenceInitialSubject = String(claim || '').match(/^\s*([\p{Lu}][\p{L}\p{N}'’.-]*)\s+(?:is|was|are|were|has|had|jest|był|była|są)\b/iu)?.[1] || '';
+  const subjectMissingFromExactQuote = Boolean(sentenceInitialSubject)
+    && !czyNazwaWlasnaWystepuje(sentenceInitialSubject, quoteNormalizedForEntities);
+  const claimHasPurposeClause = /\b(?:so that|in order to|so as to|aby|zeby|w celu)\b/i.test(claimNorm);
+  const quoteHasPurposeClause = /\b(?:so that|in order to|so as to|aby|zeby|w celu)\b/i.test(quoteNorm);
+  const exactQuoteIsSufficient = missingEntitiesFromExactQuote.length === 0
+    && !subjectMissingFromExactQuote
+    && (!claimHasPurposeClause || quoteHasPurposeClause);
+  if (quoteStructural.ok && exactQuoteIsSufficient) {
+    return {
+      ok: true,
+      sourceId: id,
+      mode: fuzzyCoverage === null ? 'exact_quote' : 'fuzzy_quote',
+      reason: fuzzyCoverage === null
+        ? 'cytat występuje w źródle i bezpośrednio wspiera claim'
+        : 'cytat powiązany ze źródłem ograniczonym dopasowaniem rozmytym i bezpośrednio wspiera claim',
+      ...(fuzzyCoverage === null ? {} : { fuzzyCoverage }),
+      ignoredSentenceInitialNames: [...ignoredSentenceInitialNames],
+    };
+  }
+  if (quoteStructural.ok && !exactQuoteIsSufficient) {
+    reasons.push(missingEntitiesFromExactQuote.length
+      ? 'cytat samodzielnie nie zawiera wszystkich nazw własnych claimu; wymagany jest lokalny kontekst źródła'
+      : subjectMissingFromExactQuote
+        ? 'cytat samodzielnie nie zawiera jawnego podmiotu claimu; wymagany jest lokalny kontekst źródła'
+        : 'cytat samodzielnie nie potwierdza relacji celu podanej w claimie; wymagany jest lokalny kontekst źródła');
+  }
+
+  // Bounded same-source synthesis supports local anaphora and facts stated in
+  // immediately adjacent sentences without granting the entire page authority
+  // to supply missing entities, dates, or causal relations from far away.
+  // Etap 2 (where-169): nazwa własna bywa dwa zdania od cytatu (nagłówek
+  // sekcji + zdanie z cytatem). Okno promienia 2 zdań nadal jest lokalne
+  // i ograniczone do tego samego źródła; twarde bramki liczb/negacji
+  // wykonały się wyżej na zdaniu cytatu i kontekście promienia 1.
+  const contextRadii = [1, 2];
+  let lastContextReason = '';
+  for (const radius of contextRadii) {
+    const boundedContext = radius === 1 ? sourceContext : buildBoundedSourceContext(block.content, quote, radius);
+    if (!boundedContext) continue;
+    const contextStructural = zgodnoscStrukturalna(boundedContext, claim, {
       allowCrossLanguageExactEvidence: true,
-      allowDistributedEvidence: false,
+      allowDistributedEvidence: true,
       nameOracle,
       fullEvidenceText: block.content,
       causalQuestion: options.causalQuestion === true,
       diagnostics: options.diagnostics,
     });
-    collectIgnoredNames(quoteStructural);
-    // A direct quote may be accepted only when it contains the claim's named
-    // entities and its stated relation. A verified quote plus nearby context is
-    // a different support mode: do not label it exact merely because a loose
-    // semantic overlap passes the structural matcher.
-    const quoteNormalizedForEntities = normalizujClaim(quote);
-    const claimEntitiesForExactQuote = [...new Set(wyodrebnijNazwyWlasne(claim, { nameOracle }))];
-    const missingEntitiesFromExactQuote = claimEntitiesForExactQuote
-      .filter(entity => !quoteNormalizedForEntities.includes(normalizujClaim(entity)));
-    // The first named subject is especially important for anaphoric quotes
-    // ("He is a High Elf"): do not let the name oracle turn that pronoun-only
-    // span into a direct quote for "Astarion is a High Elf".
-    const sentenceInitialSubject = String(claim || '').match(/^\s*([\p{Lu}][\p{L}\p{N}'’.-]*)\s+(?:is|was|are|were|has|had|jest|był|była|są)\b/iu)?.[1] || '';
-    const subjectMissingFromExactQuote = Boolean(sentenceInitialSubject)
-      && !quoteNormalizedForEntities.includes(normalizujClaim(sentenceInitialSubject));
-    const claimHasPurposeClause = /\b(?:so that|in order to|so as to|aby|zeby|w celu)\b/i.test(claimNorm);
-    const quoteHasPurposeClause = /\b(?:so that|in order to|so as to|aby|zeby|w celu)\b/i.test(quoteNorm);
-    const exactQuoteIsSufficient = missingEntitiesFromExactQuote.length === 0
-      && !subjectMissingFromExactQuote
-      && (!claimHasPurposeClause || quoteHasPurposeClause);
-    if (quoteStructural.ok && exactQuoteIsSufficient) {
-      return { ok: true, sourceId: id, mode: 'exact_quote', reason: 'cytat występuje w źródle i bezpośrednio wspiera claim', ignoredSentenceInitialNames: [...ignoredSentenceInitialNames] };
+    collectIgnoredNames(contextStructural);
+    if (contextStructural.ok) {
+      return {
+        ok: true,
+        sourceId: id,
+        mode: 'source_context',
+        reason: 'claim jest wsparty przez cytat i jego lokalny kontekst w tym samym źródle',
+        ...(fuzzyCoverage === null ? {} : { fuzzyCoverage }),
+        ignoredSentenceInitialNames: [...ignoredSentenceInitialNames],
+      };
     }
-    if (quoteStructural.ok && !exactQuoteIsSufficient) {
-      reasons.push(missingEntitiesFromExactQuote.length
-        ? 'cytat samodzielnie nie zawiera wszystkich nazw własnych claimu; wymagany jest lokalny kontekst źródła'
-        : subjectMissingFromExactQuote
-          ? 'cytat samodzielnie nie zawiera jawnego podmiotu claimu; wymagany jest lokalny kontekst źródła'
-          : 'cytat samodzielnie nie potwierdza relacji celu podanej w claimie; wymagany jest lokalny kontekst źródła');
-    }
-
-    // Bounded same-source synthesis supports local anaphora and facts stated in
-    // immediately adjacent sentences without granting the entire page authority
-    // to supply missing entities, dates, or causal relations from far away.
-    if (sourceContext) {
-      const contextStructural = zgodnoscStrukturalna(sourceContext, claim, {
-        allowCrossLanguageExactEvidence: true,
-        allowDistributedEvidence: true,
-        nameOracle,
-        fullEvidenceText: block.content,
-        causalQuestion: options.causalQuestion === true,
-        diagnostics: options.diagnostics,
-      });
-      collectIgnoredNames(contextStructural);
-      if (contextStructural.ok) {
-        return {
-          ok: true,
-          sourceId: id,
-          mode: 'source_context',
-          reason: 'claim jest wsparty przez cytat i jego lokalny kontekst w tym samym źródle',
-          ignoredSentenceInitialNames: [...ignoredSentenceInitialNames],
-        };
-      }
-      reasons.push(contextStructural.reason || quoteStructural.reason || 'kontekst cytatu nie potwierdza claimu');
-    } else {
-      reasons.push(quoteStructural.reason || 'nie udało się ustalić kontekstu cytatu');
-    }
+    lastContextReason = contextStructural.reason || lastContextReason;
   }
-
-  return { ok: false, reason: reasons[0] || 'brak zweryfikowanego evidence', ignoredSentenceInitialNames: [...ignoredSentenceInitialNames] };
+  reasons.push(lastContextReason || quoteStructural.reason || 'kontekst cytatu nie potwierdza claimu');
+  return fail();
 }
 
 const POLISH_CLAIM_LANGUAGE_CUES = /(?<![\p{L}])(?:jest|są|sa|się|sie|nie|że|ze|przez|oraz|który|która|które|jego|jej|ich|dla|gdy|bo|był|była|było|ponieważ|poniewaz|dzięki|dzieki|może|mogą|moga|można|mozna|aby|żeby|zeby|został|została|zostal|zostala|będzie|bedzie|wtedy|potem|dlatego|więc|wiec)(?![\p{L}])/giu;
@@ -577,8 +923,43 @@ function wykryjNiezgodnyJezykClaimow(answer, claims) {
 
   return claims.map((row, index) => {
     const claimLanguage = wykryjJezykClaimu(row?.claim);
-    return claimLanguage && claimLanguage !== answerLanguage ? index : -1;
+    if (!claimLanguage || claimLanguage === answerLanguage) return -1;
+    // Etap 2 (relationship-451): claim w innym języku niż odpowiedź nie jest
+    // błędem, gdy jest poprawnym tłumaczeniem zdania odpowiedzi. Równoważność
+    // wymaga kotwicy encji (wszystkie nazwy własne claimu obecne w zdaniu
+    // odpowiedzi), wspólnego pojęcia cross-language lub parytetu liczb oraz
+    // zgodnej polaryzacji. Bez kotwicy encji mismatch nadal obowiązuje.
+    // Claim będący dosłowną kopią cytatu nigdy nie jest „tłumaczeniem”:
+    // porównanie cytatu z samym sobą nie dowodzi zgodności z odpowiedzią
+    // (kontrakt z testu validator-language-contract).
+    const claimIsQuoteCopy = normalizujClaim(row?.claim) !== ''
+      && normalizujClaim(row?.claim) === normalizujClaim(row?.evidence_quote || '');
+    return !claimIsQuoteCopy && czyClaimJestTlumaczeniemZdaniaOdpowiedzi(row?.claim, answer) ? -1 : index;
   }).filter(index => index >= 0);
+}
+
+function czyClaimJestTlumaczeniemZdaniaOdpowiedzi(claim, answer) {
+  const claimText = String(claim || '').trim();
+  if (!claimText) return false;
+  const claimEntities = wyodrebnijNazwyWlasne(claimText);
+  if (!claimEntities.length) return false;
+  const claimConcepts = pojeciaCrossLanguage(claimText);
+  const claimNumbers = wyodrebnijLiczbyIDaty(claimText);
+  const sentences = String(answer || '')
+    .split(/(?<=[.!?])\s+|\n+/u)
+    .map(sentence => sentence.trim())
+    .filter(Boolean);
+  return sentences.some(sentence => {
+    const normalizedSentence = normalizujClaim(sentence);
+    if (!claimEntities.every(entity => czyNazwaWlasnaWystepuje(entity, normalizedSentence))) return false;
+    const sharedConcepts = [...claimConcepts].filter(concept => pojeciaCrossLanguage(sentence).has(concept));
+    const sentenceNumbers = wyodrebnijLiczbyIDaty(sentence);
+    const numbersParity = claimNumbers.length > 0
+      && claimNumbers.every(number => sentenceNumbers.includes(number));
+    if (sharedConcepts.length === 0 && !numbersParity) return false;
+    // Polaryzacja musi się zgadzać; sprzeczna negacja dyskwalifikuje równoważność.
+    return sprawdzTwardeKonflikty(sentence, claimText, { checkNegationOnly: true }).ok;
+  });
 }
 
 
@@ -808,14 +1189,21 @@ function normalizujWynikWalidatora(wynik, model, provider = 'gemini', allowedSou
   const evidenceQuoteVerified = claims.map((c, index) =>
     Boolean(c.evidence_quote) && effectiveClaimSourceIds[index].some(id => {
       const block = blockBySourceId.get(id);
-      return block ? quoteExists(block.content, c.evidence_quote) : false;
+      // Etap 2: cytat zweryfikowany ograniczonym dopasowaniem rozmytym jest
+      // zweryfikowanym cytatem (powiązany z dosłownym oknem źródła), więc
+      // diagnostyka evidence_quote_not_exact go nie oznacza.
+      return block ? (quoteExists(block.content, c.evidence_quote) || Boolean(findFuzzyQuoteMatch(block.content, c.evidence_quote))) : false;
     })
   );
   const evidenceContexts = claims.map((claim, index) => {
     for (const id of effectiveClaimSourceIds[index]) {
       const block = blockBySourceId.get(id);
-      if (!block || !quoteExists(block.content, claim.evidence_quote)) continue;
-      return buildBoundedSourceContext(block.content, claim.evidence_quote, 1) || claim.evidence_quote;
+      if (!block) continue;
+      if (quoteExists(block.content, claim.evidence_quote)) {
+        return buildBoundedSourceContext(block.content, claim.evidence_quote, 1) || claim.evidence_quote;
+      }
+      const fuzzy = findFuzzyQuoteMatch(block.content, claim.evidence_quote);
+      if (fuzzy) return buildBoundedSourceContext(block.content, fuzzy.quote, 1) || fuzzy.quote;
     }
     return claim.evidence_quote || '';
   });
@@ -1272,7 +1660,9 @@ module.exports = {
   buildGroqValidatorResponseFormat,
   buildOpenRouterValidatorResponseFormat,
   wytnijJsonWalidatora,
+  naprawJsonWalidatora,
   czyWartoDrugaOpinieWalidatora,
+  czyMoznaPublikowacUnverifiedPoOdrzuceniu,
   zbudujFeedbackTlumaczeniaClaimow,
   normalizujWynikWalidatora,
   sprawdzPokrycieCzesciPytania,

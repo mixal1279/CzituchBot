@@ -8,6 +8,7 @@ const { normalizeFactText, scoreGoldenFacts } = require('../ai/benchmark-scorer'
 const { summarizeClaimSupportAudits } = require('../ai/claim-support');
 const { resetProviderQuotaCooldowns } = require('../ai/fallback');
 const { agregujMetrykiWalidatorow } = require('../ai/validator-telemetry');
+const { resolvePrimaryValidator } = require('../ai/validator-order');
 
 if (require.main === module && process.env.AI_LIVE_BENCHMARK !== '1') {
   console.error('Live benchmark jest celowo zablokowany. Ustaw AI_LIVE_BENCHMARK=1.');
@@ -323,6 +324,107 @@ function writeBenchmarkReport(report, destination = process.env.AI_BENCHMARK_JSO
   return serialized;
 }
 
+// Etap 4: bramki etapowe. Próg pośredni (domyślnie 7/7/0,40) daje sygnał
+// regresji/postępu, zanim osiągalny będzie próg docelowy (9/8/0,75 z env
+// AI_BENCHMARK_MIN_*). Oba progi konfigurowalne env; raport zawsze pokazuje,
+// który przeszedł. Exit 1 tylko za próg docelowy (gdy skonfigurowany) albo
+// za pośredni przy AI_BENCHMARK_REQUIRE_STAGE=1. Nieważny pomiar (exit 3)
+// nigdy nie jest porażką jakościową.
+function resolveBenchmarkGates(env = process.env) {
+  const num = (value, fallback) => {
+    const parsed = Number(value);
+    return value != null && String(value).trim() !== '' && Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+  };
+  return {
+    stage: {
+      minAnswered: num(env.AI_BENCHMARK_STAGE_MIN_ANSWERED, 7),
+      minComplete: num(env.AI_BENCHMARK_STAGE_MIN_COMPLETE, 7),
+      minFactual: num(env.AI_BENCHMARK_STAGE_MIN_FACTUAL, 0.4),
+      required: env.AI_BENCHMARK_REQUIRE_STAGE === '1',
+    },
+    target: {
+      minAnswered: num(env.AI_BENCHMARK_MIN_ANSWERED, 0),
+      minComplete: num(env.AI_BENCHMARK_MIN_COMPLETE, 0),
+      minFactual: num(env.AI_BENCHMARK_MIN_FACTUAL, 0),
+    },
+  };
+}
+
+function evaluateGate(metrics, gate) {
+  const reasons = [];
+  if (gate.minAnswered > 0 && metrics.answered < gate.minAnswered) reasons.push(`odpowiedzi ${metrics.answered}/${metrics.total} < wymagane ${gate.minAnswered}`);
+  if (gate.minComplete > 0 && metrics.complete < gate.minComplete) reasons.push(`kompletne ${metrics.complete}/${metrics.total} < wymagane ${gate.minComplete}`);
+  if (gate.minFactual > 0 && gate.minFactual <= 1 && metrics.factualRate < gate.minFactual) reasons.push(`gold facts (case) ${metrics.factualRate.toFixed(2)} < wymagane ${gate.minFactual}`);
+  return { passed: reasons.length === 0, reasons, thresholds: { ...gate } };
+}
+
+function evaluateBenchmarkGates(metrics, gates = resolveBenchmarkGates()) {
+  return {
+    stage: evaluateGate(metrics, gates.stage),
+    target: evaluateGate(metrics, gates.target),
+    stageRequired: gates.stage.required === true,
+  };
+}
+
+// Czytelne podsumowanie artefaktu — zapisywane zawsze obok JSON, także przy
+// nieważnym runie (exit 3) i crashu, żeby wynik nie ginął w logach.
+function buildBenchmarkSummaryMarkdown(report) {
+  const d = report.diagnostics || {};
+  const gates = report.gates || {};
+  const outcomeLabel = {
+    valid_pass: 'WAŻNY — progi osiągnięte',
+    valid_quality_fail: 'WAŻNY — porażka jakościowa (exit 1)',
+    invalid_provider_degradation: 'NIEWAŻNY — degradacja providerów (exit 3), nie werdykt o kodzie',
+    invalid_run_error: 'NIEWAŻNY — błąd wykonania benchmarku (exit 3), nie werdykt o kodzie',
+  }[report.outcome] || (report.valid ? 'WAŻNY' : 'NIEWAŻNY');
+  const gateLine = (label, gate) => gate
+    ? `- Bramka ${label}: ${gate.passed ? 'PRZESZŁA' : 'NIE PRZESZŁA'} (próg ${gate.thresholds.minAnswered}/${gate.thresholds.minComplete}/${gate.thresholds.minFactual})${gate.reasons?.length ? ' — ' + gate.reasons.join('; ') : ''}`
+    : null;
+  const lines = [
+    '# AI live benchmark — podsumowanie',
+    '',
+    `- Wynik: **${outcomeLabel}**`,
+    `- Przypadków: ${report.total ?? 0} (ziarno ${report.seed ?? 0}), główny walidator: ${report.primaryValidator || d.primaryValidator || 'xkiro'}`,
+    `- Odpowiedzi: ${report.answeredAccuracy ?? 'n/a'}, kompletność: ${report.completenessAccuracy ?? 'n/a'}`,
+    `- Gold facts: case=${report.factualAccuracy ?? 'n/a'}, fact-level=${report.factualFactAccuracy ?? 'n/a'} (${report.factualPassedFacts ?? 0}/${report.factualRequiredFacts ?? 0})`,
+    gateLine('etapowa', gates.stage),
+    gateLine('docelowa', gates.target),
+    `- Odrzucone odpowiedzi zaakceptowane przez judge: ${report.discardedJudgeAcceptedCount ?? 0}`,
+    `- Wywołania walidatora: ${d.validatorCalls ?? 0}, primary: ${d.primaryValidatorCalls ?? 0} (werdykty ${d.primaryValidatorVerdictCalls ?? 0}), niedostępne: ${d.validatorUnavailable ?? 0}`,
+    `- Ograniczenia jakości: ${(d.qualityDegradationReasons || []).join(', ') || 'brak'}`,
+    `- Błędy generatora: ${(d.generationProviderFailures || []).join(', ') || 'brak'}`,
+    report.error ? `- Błąd wykonania: ${report.error}` : null,
+    '',
+    'Pełne dane: raport JSON obok tego pliku.',
+  ];
+  return lines.filter(line => line !== null).join('\n') + '\n';
+}
+
+function resolveBenchmarkSummaryPath(env = process.env) {
+  if (env.AI_BENCHMARK_SUMMARY_PATH) return env.AI_BENCHMARK_SUMMARY_PATH;
+  if (!env.AI_BENCHMARK_JSON_PATH) return null;
+  return env.AI_BENCHMARK_JSON_PATH.replace(/\.json$/i, '') + '-summary.md';
+}
+
+// Artefakty zawsze: JSON + podsumowanie MD, niezależnie od ważności runu.
+function writeBenchmarkArtifacts(report, env = process.env) {
+  const serialized = writeBenchmarkReport(report, env.AI_BENCHMARK_JSON_PATH);
+  const summaryPath = resolveBenchmarkSummaryPath(env);
+  if (summaryPath) {
+    const outputPath = path.resolve(summaryPath);
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+    const temporaryPath = `${outputPath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fs.writeFileSync(temporaryPath, buildBenchmarkSummaryMarkdown(report), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(temporaryPath, outputPath);
+    } catch (error) {
+      try { fs.unlinkSync(temporaryPath); } catch (_) {}
+      throw error;
+    }
+  }
+  return serialized;
+}
+
 function writeStdoutAndWait(text, stream = process.stdout) {
   return new Promise((resolve, reject) => {
     try {
@@ -448,7 +550,10 @@ function formatBenchmarkFailureDiagnostics(results, limit = 20) {
   return lines;
 }
 
-function buildBenchmarkDiagnostics(results, allCases = benchmark.cases, selectedCases = cases) {
+function buildBenchmarkDiagnostics(results, allCases = benchmark.cases, selectedCases = cases, options = {}) {
+  // Etap 4: kryteria ważności względem WYBRANEGO primary walidatora
+  // (AI_VALIDATOR_PRIMARY / AI_VALIDATOR_XKIRO=0), domyślnie xKiro.
+  const primaryValidator = options.primaryValidator || resolvePrimaryValidator(process.env);
   const validatorRows = results.flatMap(result => result.validatorResults || []);
   const validatorProviderCalls = {};
   const validatorStatusCounts = {};
@@ -495,8 +600,8 @@ function buildBenchmarkDiagnostics(results, allCases = benchmark.cases, selected
   );
   const goldCases = allCases.filter(item => item.expected?.factual?.independentGold === true);
   const selectedGoldCases = selectedCases.filter(item => item.expected?.factual?.independentGold === true);
-  // Only primary roles make the run invalid: Groq generates and Cohere through
-  // xKiro validates. Gemini, Groq-validator and OpenRouter are fallbacks.
+  // Only primary roles make the run invalid: Groq generates and the selected
+  // primary validator validates (xKiro by default). Other validators are fallbacks.
   const generationAttempts = results.flatMap(result =>
     (result.generationAttempts || [])
       .filter(attempt => attempt.skipped !== true && attempt.provider)
@@ -520,16 +625,20 @@ function buildBenchmarkDiagnostics(results, allCases = benchmark.cases, selected
   const failedValidatorProviders = failedProvidersInRole(validatorAttempts);
   const failedOutageProviders = [...new Set([
     ...failedGenerationProviders.filter(provider => provider === 'groq'),
-    ...failedValidatorProviders.filter(provider => provider === 'xkiro'),
+    ...failedValidatorProviders.filter(provider => provider === primaryValidator),
   ])].sort();
   const degradedProviders = [...new Set([
     ...failedGenerationProviders.filter(provider => provider !== 'groq').map(provider => `${provider}:generation`),
-    ...failedValidatorProviders.filter(provider => provider !== 'xkiro').map(provider => `${provider}:validator`),
+    ...failedValidatorProviders.filter(provider => provider !== primaryValidator).map(provider => `${provider}:validator`),
   ])].sort();
   const validatorCalls = validatorRows.filter(row => row.skipped !== true).length;
   const xkiroValidatorRows = validatorRows.filter(row => String(row.provider || '').toLowerCase() === 'xkiro');
   const xkiroValidatorCalls = xkiroValidatorRows.filter(row => row.skipped !== true).length;
   const xkiroValidatorVerdictCalls = xkiroValidatorRows.filter(row => row.skipped !== true && row.safetyBlocked !== true
+    && row.status !== 'unavailable' && row.status !== 'error').length;
+  const primaryValidatorRows = validatorRows.filter(row => String(row.provider || '').toLowerCase() === primaryValidator);
+  const primaryValidatorCalls = primaryValidatorRows.filter(row => row.skipped !== true).length;
+  const primaryValidatorVerdictCalls = primaryValidatorRows.filter(row => row.skipped !== true && row.safetyBlocked !== true
     && row.status !== 'unavailable' && row.status !== 'error').length;
   const validatorSafetyBlocks = validatorRows.filter(row => row.safetyBlocked === true && row.skipped !== true).length;
   const validatorVerdictCalls = validatorRows.filter(row => row.skipped !== true && row.safetyBlocked !== true
@@ -542,9 +651,9 @@ function buildBenchmarkDiagnostics(results, allCases = benchmark.cases, selected
   if (validatorCalls === 0) qualityDegradationReasons.push('no_validator_calls');
   else if (validatorSafetyBlocks > 0 && validatorVerdictCalls === 0) qualityDegradationReasons.push('all_validator_calls_safety_blocked');
   else if (validatorCalls < results.length) qualityDegradationReasons.push('validator_calls_below_case_count');
-  if (xkiroValidatorCalls === 0) qualityDegradationReasons.push('no_primary_validator_calls');
-  else if (xkiroValidatorCalls < results.length) qualityDegradationReasons.push('primary_validator_calls_below_case_count');
-  if (xkiroValidatorVerdictCalls < results.length) qualityDegradationReasons.push('primary_validator_verdicts_below_case_count');
+  if (primaryValidatorCalls === 0) qualityDegradationReasons.push('no_primary_validator_calls');
+  else if (primaryValidatorCalls < results.length) qualityDegradationReasons.push('primary_validator_calls_below_case_count');
+  if (primaryValidatorVerdictCalls < results.length) qualityDegradationReasons.push('primary_validator_verdicts_below_case_count');
   if (validatorUnavailableRate > 0.25) qualityDegradationReasons.push('validator_unavailable_rate_above_25_percent');
   if (degradedProviders.length > 0) qualityDegradationReasons.push('fallback_provider_degradation');
   if (generationProviderFailures.length > 0) qualityDegradationReasons.push('generation_provider_errors');
@@ -574,6 +683,9 @@ function buildBenchmarkDiagnostics(results, allCases = benchmark.cases, selected
     requestsUnavailable: results.filter(result => result.finalStatus === 'unavailable').length,
     validatorCalls,
     validatorVerdictCalls,
+    primaryValidator,
+    primaryValidatorCalls,
+    primaryValidatorVerdictCalls,
     xkiroValidatorCalls,
     xkiroValidatorVerdictCalls,
     validatorUnavailableRate: Number(validatorUnavailableRate.toFixed(3)),
@@ -623,11 +735,15 @@ function buildBenchmarkDiagnostics(results, allCases = benchmark.cases, selected
   };
 }
 
+// Częściowe wyniki bieżącego runu — przy crashu artefakt i tak powstaje.
+let activeBenchmarkRun = null;
+
 async function run() {
   const { zapytajAI } = require('../czituch_bot');
   resetProviderQuotaCooldowns();
   const started = Date.now();
   const results = [];
+  activeBenchmarkRun = { results, started };
   const validatorMetricsRaw = [];
   for (let i = 0; i < cases.length; i++) {
     const item = cases[i];
@@ -867,34 +983,51 @@ async function run() {
     diagnostics: diagnostic,
     failures: results.filter(x => !x.answered || x.judgeStatus !== 'accepted' || x.factualPassed === false).slice(0, 100),
   };
-  const serializedReport = writeBenchmarkReport(report);
+  // Etap 4: bramki etapowe + jawna klasyfikacja wyniku w artefakcie.
+  const factualRate = factualCases.length > 0 ? factualPassed / factualCases.length : 1;
+  report.primaryValidator = diagnostic.primaryValidator;
+  report.gates = evaluateBenchmarkGates(
+    { answered, complete, total: results.length, factualRate },
+    resolveBenchmarkGates(process.env),
+  );
+  const targetConfigured = report.gates.target.thresholds.minAnswered > 0
+    || report.gates.target.thresholds.minComplete > 0
+    || report.gates.target.thresholds.minFactual > 0;
+  const qualityFailed = (targetConfigured && !report.gates.target.passed)
+    || (report.gates.stageRequired && !report.gates.stage.passed);
+  report.outcome = !report.valid
+    ? 'invalid_provider_degradation'
+    : (qualityFailed ? 'valid_quality_fail' : 'valid_pass');
+  report.exitCode = !report.valid ? 3 : (qualityFailed ? 1 : 0);
+  // Artefakty zapisywane zawsze — też przy nieważnym runie (exit 3).
+  const serializedReport = writeBenchmarkArtifacts(report);
   if (!process.env.AI_BENCHMARK_JSON_PATH) await writeStdoutAndWait(serializedReport);
+  const stageGate = report.gates.stage;
+  console.error(`[LIVE BENCHMARK] Bramka etapowa ${stageGate.thresholds.minAnswered}/${stageGate.thresholds.minComplete}/${stageGate.thresholds.minFactual}: ${stageGate.passed ? 'PRZESZŁA' : 'NIE PRZESZŁA'}${stageGate.reasons.length ? ' (' + stageGate.reasons.join('; ') + ')' : ''}.`);
+  if (targetConfigured) {
+    const targetGate = report.gates.target;
+    console.error(`[LIVE BENCHMARK] Bramka docelowa ${targetGate.thresholds.minAnswered}/${targetGate.thresholds.minComplete}/${targetGate.thresholds.minFactual}: ${targetGate.passed ? 'PRZESZŁA' : 'NIE PRZESZŁA'}${targetGate.reasons.length ? ' (' + targetGate.reasons.join('; ') + ')' : ''}.`);
+  }
   if (!report.valid) {
     const reasons = [
       ...(diagnostic.outageProviders || []).map(provider => `provider outage: ${provider}`),
       ...(diagnostic.qualityDegradationReasons || []),
     ];
-    console.error(`[LIVE BENCHMARK] WYNIK NIEWAŻNY / NIEPORÓWNYWALNY: ${reasons.join('; ') || 'niewystarczająca dostępność providerów'}.`);
+    console.error(`[LIVE BENCHMARK] WYNIK NIEWAŻNY / NIEPORÓWNYWALNY (exit 3, degradacja providerów — NIE porażka jakościowa): ${reasons.join('; ') || 'niewystarczająca dostępność providerów'}.`);
     console.error('[LIVE BENCHMARK] Nie oceniaj jakości kodu po tym runie; sprawdź providerów i uruchom ponownie.');
     console.error('[LIVE BENCHMARK] Szczegóły niezaliczonych przypadków:');
     for (const line of formatBenchmarkFailureDiagnostics(results)) console.error(line);
     process.exitCode = 3;
     return;
   }
-  const minAnswered = Number(process.env.AI_BENCHMARK_MIN_ANSWERED) || 0;
-  const minComplete = Number(process.env.AI_BENCHMARK_MIN_COMPLETE) || 0;
-  const minFactual = Number(process.env.AI_BENCHMARK_MIN_FACTUAL) || 0;
-  if (minAnswered > 0 || minComplete > 0 || minFactual > 0) {
-    const factualRate = factualCases.length > 0 ? factualPassed / factualCases.length : 1;
-    const gateReasons = [];
-    if (Number.isFinite(minAnswered) && minAnswered >= 0 && answered < minAnswered) gateReasons.push(`odpowiedzi ${answered}/${results.length} < wymagane ${minAnswered}`);
-    if (Number.isFinite(minComplete) && minComplete >= 0 && complete < minComplete) gateReasons.push(`kompletne ${complete}/${results.length} < wymagane ${minComplete}`);
-    if (Number.isFinite(minFactual) && minFactual >= 0 && minFactual <= 1 && factualRate < minFactual) gateReasons.push(`gold facts ${factualRate.toFixed(2)} < wymagane ${minFactual}`);
-    if (gateReasons.length) {
-      console.error(`[LIVE BENCHMARK] PRÓG NIEOSIĄGNIĘTY: ${gateReasons.join('; ')}`);
-      for (const line of formatBenchmarkFailureDiagnostics(results)) console.error(line);
-      process.exitCode = 1;
-    }
+  if (qualityFailed) {
+    const gateReasons = [
+      ...(targetConfigured && !report.gates.target.passed ? report.gates.target.reasons : []),
+      ...(report.gates.stageRequired && !report.gates.stage.passed ? report.gates.stage.reasons.map(reason => `bramka etapowa: ${reason}`) : []),
+    ];
+    console.error(`[LIVE BENCHMARK] PORAŻKA JAKOŚCIOWA (exit 1, pomiar ważny): ${gateReasons.join('; ')}`);
+    for (const line of formatBenchmarkFailureDiagnostics(results)) console.error(line);
+    process.exitCode = 1;
   }
   if (process.env.AI_BENCHMARK_REQUIRE_PERFECT === '1') {
     // Tylko wybrane przypadki mają gold facts. Przy rotacji ziarnem może ich nie być w próbce.
@@ -914,11 +1047,32 @@ async function run() {
 }
 
 module.exports = { validateBenchmarkDataset, normalizeBenchmarkQuestion, isBenchmarkRunValid, resolveDelayMs,
-  wybierzOdrzuconaOdpowiedz, summarizeFalseRejectMetrics, normalizeFactText, scoreGoldenFacts, stratifiedCases, buildQuestionForBot, isFailureText, evaluateBenchmarkAnswer, isFalseReject, extractClaimSupportAudit, classifyBenchmarkOutcome, buildBenchmarkDiagnostics, formatBenchmarkFailureDiagnostics, writeBenchmarkReport, writeStdoutAndWait, run };
+  wybierzOdrzuconaOdpowiedz, summarizeFalseRejectMetrics, normalizeFactText, scoreGoldenFacts, stratifiedCases, buildQuestionForBot, isFailureText, evaluateBenchmarkAnswer, isFalseReject, extractClaimSupportAudit, classifyBenchmarkOutcome, buildBenchmarkDiagnostics, formatBenchmarkFailureDiagnostics, writeBenchmarkReport, writeBenchmarkArtifacts, buildBenchmarkSummaryMarkdown, resolveBenchmarkSummaryPath, resolveBenchmarkGates, evaluateBenchmarkGates, writeStdoutAndWait, run };
 
 if (require.main === module) {
   run().catch(error => {
     console.error(error?.stack || error);
-    process.exitCode = 1;
+    // Crash benchmarku to nieważny pomiar (exit 3), nie porażka jakościowa;
+    // artefakt z częściowymi wynikami zapisujemy mimo błędu.
+    try {
+      const partial = activeBenchmarkRun?.results || [];
+      writeBenchmarkArtifacts({
+        benchmark: benchmark.name,
+        mode: 'live',
+        seed: benchmarkSeed,
+        valid: false,
+        outcome: 'invalid_run_error',
+        exitCode: 3,
+        total: partial.length,
+        primaryValidator: resolvePrimaryValidator(process.env),
+        error: String(error?.message || error),
+        durationMs: activeBenchmarkRun ? Date.now() - activeBenchmarkRun.started : null,
+        diagnostics: partial.length ? buildBenchmarkDiagnostics(partial, benchmark.cases, cases) : { qualityDegradationReasons: ['benchmark_run_error'] },
+        failures: partial.filter(x => !x.answered || x.judgeStatus !== 'accepted' || x.factualPassed === false).slice(0, 100),
+      });
+    } catch (artifactError) {
+      console.error('[LIVE BENCHMARK] Nie udało się zapisać artefaktu po błędzie:', artifactError?.message || artifactError);
+    }
+    process.exitCode = 3;
   });
 }

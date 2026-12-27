@@ -13,10 +13,17 @@ function normalizeGroqBaseUrl(value) {
 const REASONING_HEADROOM_TOKENS = { 'openai/gpt-oss-120b': 1500, default: 800 };
 const REASONING_MIN_ANSWER_TOKENS = 300;
 const REASONING_TOKEN_CEILING = 4000;
-// Do not reserve more time than a validator can realistically preserve after
-// slow generation fallbacks. 24s made the entire validator chain skip at ~15s
-// remaining in the 40s live benchmark. Keep a 10.5s tail for recovery/fallback.
-const INITIAL_VALIDATOR_REPAIR_RESERVE_MS = 10500;
+// Pierwszy przebieg walidacji musi zostawić czas na generację naprawczą
+// (min. 13.5 s: próba providera + rezerwa generacji) oraz rewalidację
+// naprawionej odpowiedzi (min. 6.5 s: timeout walidatora + jego rezerwa),
+// inaczej odrzucenie walidatora zjada budżet naprawy i pipeline kończy
+// abstynencją mimo czasu na odpowiedź. Rezerwa jest skalowana w
+// computeValidatorReserveMs: przy małym pozostałym czasie wraca do 10.5 s,
+// bo 24 s rezerwy przy ~15 s pozostałego czasu pomijało cały łańcuch
+// walidatorów w 40 s benchmarku (regresja 2026-10).
+const INITIAL_VALIDATOR_REPAIR_RESERVE_MS = 20000;
+const REPAIR_AND_REVALIDATION_RESERVE_MS = 20000;
+const REPAIR_GENERATION_MIN_BUDGET_MS = 13500;
 const UNAVAILABLE_REPAIR_MIN_REMAINING_MS = 18000;
 const boostedPayloads = new WeakSet();
 
@@ -276,7 +283,17 @@ function shouldAttemptUnavailableRepair({ remainingMs, hasEvidence, alreadyAttem
 
 function computeValidatorReserveMs(remainingMs, currentSlot = 1, maxValidators = 3, minimumReserveMs = 0) {
   const remaining = Number(remainingMs);
-  const repairReserve = Math.max(0, Number(minimumReserveMs) || 0);
+  // Rezerwa naprawcza skaluje się z pozostałym czasem: pełne 20 s (naprawa
+  // + rewalidacja) tylko gdy budżet żądania na to pozwala; przy małym
+  // pozostałym czasie schodzimy do 10.5 s, żeby walidator w ogóle wystartował.
+  const requestedReserve = Math.max(0, Number(minimumReserveMs) || 0);
+  const repairReserve = requestedReserve === 0
+    ? 0
+    : remaining >= 45000
+      ? requestedReserve
+      : remaining >= 30000
+        ? Math.min(requestedReserve, 16000)
+        : Math.min(requestedReserve, 10500);
   const withRepairReserve = base => Math.max(base, repairReserve);
   if (!Number.isFinite(remaining) || remaining <= 0) return 0;
 
@@ -443,6 +460,8 @@ module.exports = {
   computeValidatorReserveMs,
   computeGenerationTimeout,
   INITIAL_VALIDATOR_REPAIR_RESERVE_MS,
+  REPAIR_AND_REVALIDATION_RESERVE_MS,
+  REPAIR_GENERATION_MIN_BUDGET_MS,
   UNAVAILABLE_REPAIR_MIN_REMAINING_MS,
   shouldAttemptUnavailableRepair,
 };
